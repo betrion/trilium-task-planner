@@ -2889,16 +2889,47 @@ function PlannerApp() {
 
     /* Open the source note: split panel by default; new tab on
        Ctrl/Cmd/Shift/middle-click. Falls back to activateNote. */
-    const onCardClick = useCallback((task, e) => {
+    /* Plain click opens the task's note in ONE side split, reused across clicks:
+       the first click opens a split and remembers its context id; later clicks
+       point that same split at the new note (as long as it's still open and in
+       the same tab as the planner). Ctrl/Cmd/Shift/middle-click opens a new tab. */
+    const previewNtxId = useRef(null);
+    const onCardClick = useCallback(async (task, e) => {
         if (e && (e.defaultPrevented || (e.button !== 0 && e.button !== 1))) return;
         if (justDragged()) return;
         const wantsNewTab = e && (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1);
         try {
             if (wantsNewTab) {
-                api.openTabWithNote(task.noteId, true);
-            } else {
-                api.openSplitWithNote(task.noteId, true);
+                await api.openTabWithNote(task.noteId, true);
+                return;
             }
+            const tm = window.glob && window.glob.appContext && window.glob.appContext.tabManager;
+            if (tm && Array.isArray(tm.noteContexts)) {
+                const active = tm.getActiveContext && tm.getActiveContext();
+                const activeMain = active && active.getMainContext ? active.getMainContext().ntxId : null;
+                const existing = previewNtxId.current
+                    && tm.noteContexts.find(c => c.ntxId === previewNtxId.current);
+                const sameTab = existing && existing.getMainContext
+                    && existing.getMainContext().ntxId === activeMain
+                    // never retarget the pane that shows the planner itself
+                    && ![api.startNote && api.startNote.noteId, api.currentNote && api.currentNote.noteId]
+                        .includes(existing.noteId);
+                if (existing && sameTab) {
+                    await existing.setNote(task.noteId);
+                    if (tm.activateNoteContext) await tm.activateNoteContext(existing.ntxId);
+                    return;
+                }
+                const before = new Set(tm.noteContexts.map(c => c.ntxId));
+                await api.openSplitWithNote(task.noteId, true);
+                // The new split's context appears shortly after; remember it.
+                for (let i = 0; i < 20; i++) {
+                    const created = tm.noteContexts.find(c => !before.has(c.ntxId));
+                    if (created) { previewNtxId.current = created.ntxId; break; }
+                    await new Promise(r => setTimeout(r, 50));
+                }
+                return;
+            }
+            await api.openSplitWithNote(task.noteId, true);
         } catch (err) {
             console.error('open failed, falling back:', err);
             activateNote(task.noteId);

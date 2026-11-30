@@ -49,3 +49,8 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
   Now, after a card leaves its slot, clicks on cards (✓, ✕ and opening the note) are ignored until the mouse really
   moves (more than 4 px; Chrome's synthetic re-layout mousemoves don't count). Touch and pen taps are unaffected.
   Reproduced and verified in the browser with a throwaway test note.
+
+### planner/planner.jsx — one reusable note pane
+- Clicking a card used to open a new split pane every time. Now the first click opens a split, and later clicks point
+  that same split at the new note, as long as it's still open and in the planner's tab. If it was closed, a fresh one
+  opens. Ctrl/Cmd/Shift/middle-click still opens a new tab.
