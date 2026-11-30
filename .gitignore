@@ -1,4 +1,2 @@
-knowledge-debt.zip
-planner.zip
-trackhours.zip
-_packaged/
+node_modules/
+.DS_Store

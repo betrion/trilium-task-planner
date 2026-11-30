@@ -1,0 +1,34 @@
+# Changes from the original
+
+This repository's history begins with Paulo van Breugel's
+[ecodiv/Trilium_scripts](https://github.com/ecodiv/Trilium_scripts) (GPL-3.0). The last upstream commit included
+is `04f0612` (2026-11-14). Everything after that is a separate project by betrion. The upstream scripts that are
+not part of this project (CV builder, EML/ICS import, knowledge debt, track hours, tagging, Thunderbird add-on)
+were removed. Use the upstream repository for those.
+
+The planner here is based on an earlier upstream version of `weeklyplanner/planner.jsx` (from before upstream added
+`~tag` relation tasks). It was modified as follows (GPL-3.0 §5a notice):
+
+## 2026-11-30 — betrion
+
+### planner/planner.jsx
+- **Cancel button (✕)** on every card, with a two-click confirm. It rewrites the source line as
+  `<span style="color:#cfcfcf"><s>CANCELLED …</s></span>`, which is greyed out and struck through. `<s>` is used because it
+  survives the editor in both read and edit mode. Cancelling a recurring task ends the recurrence. For whole-note tasks
+  the label becomes `#todo=cancelled`, and cancelled note tasks are skipped by the scan.
+- **Close-date stamps.** ✓ appends `✓ YYYY-MM-DD` and ✕ appends `✕ YYYY-MM-DD` to the closed line.
+- **Moving a card rewrites the source `@date`.** This applies to drag & drop, the right-click move menu and dismissing an
+  overdue badge.
+  - The line's date token is replaced with the target day, or appended if the line has none. Moving to Backlog removes it.
+  - Lines are located with the same index + text verification as mark-done. If the note has changed underneath, no
+    rewrite happens and the planner reloads instead.
+  - Because task ids embed the first 48 characters, the `#plannerdata` entry (date, column order, progress) is re-keyed
+    to the new id.
+  - This also fixes a case where a task dragged to Backlog jumped back to the date still written in its text.
+- New theme label `#wp_color_cancel_btn` for the ✕ button colour.
+
+### highlighter/ (new)
+- `task-highlighter.js` / `.css`: an in-note companion to the planner. It provides prefix chips, edit-mode borders,
+  EMAIL and CANCELLED styling, a click-the-prefix kind menu (edit and read-only mode), coloured and clickable `@date`
+  tokens with a reschedule menu, close-date stamps, `#plannerdata` synchronisation, and a "N today · M overdue" count
+  on the planner's toolbar launcher. See the README.
