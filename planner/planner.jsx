@@ -1449,6 +1449,8 @@ body.pl-resizing * { cursor:col-resize !important; }
     opacity:1; background:${theme.colorCancelBtn}; border-color:${theme.colorCancelBtn}; color:#fff;
 }
 .pl-task-cancel-btn.working { opacity:1; background:${theme.bgHover}; cursor:wait; }
+/* Being closed (✓/✕): keep the slot, fade out, swallow further clicks. */
+.pl-task.closing { opacity:.35; pointer-events:none; transition:opacity .15s; }
 .pl-task-done-btn:hover {
     background:${theme.colorDoneBtn}; border-color:${theme.colorDoneBtn}; color:#fff;
 }
@@ -1716,7 +1718,9 @@ function renderTaskText(text) {
     return parts;
 }
 
-function TaskCard({ task, progress, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
+let lastDoneClickAt = 0;   // shared across cards: see handleDone
+
+function TaskCard({ task, progress, closing, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
     const [working, setWorking] = useState(false);
     // Two-click cancel: first click arms the ✕ (turns red), a second click
     // within 3s cancels. Avoids a blocking confirm() dialog and accidental hits.
@@ -1752,20 +1756,25 @@ function TaskCard({ task, progress, overrides, draggable, onClick, onContextMenu
 
     const handleDone = async (e) => {
         e.stopPropagation();
-        if (working) return;
+        // Ignore the 2nd click of a double-click, clicks on a card that is
+        // already being closed, and a ✓ click within 400 ms of the previous one
+        // (a recurring card moves away at once, so the next card slides up).
+        if (working || closing || e.detail > 1) return;
+        if (Date.now() - lastDoneClickAt < 400) return;
+        lastDoneClickAt = Date.now();
         setWorking(true);
         try {
             await onMarkDone(task);
-            // A recurring card isn't removed — it just moves columns — so there's
-            // no unmount to discard the spinner. Clear it explicitly.
-            if (task.interval) setWorking(false);
+            // A recurring card isn't removed — it just moves columns — and a
+            // failed close leaves the card in place, so clear the spinner.
+            setWorking(false);
         }
         catch (err) { console.error(err); setWorking(false); }
     };
 
     const handleCancel = async (e) => {
         e.stopPropagation();
-        if (working || !onCancel) return;
+        if (working || closing || !onCancel) return;
         if (!armed) {
             setArmed(true);
             clearTimeout(armTimer.current);
@@ -1791,8 +1800,8 @@ function TaskCard({ task, progress, overrides, draggable, onClick, onContextMenu
 
     return (
         <div
-            class="pl-task"
-            draggable={draggable}
+            class={`pl-task${closing ? ' closing' : ''}`}
+            draggable={draggable && !closing}
             data-task-id={task.id}
             onClick={handleCardClick}
             onAuxClick={handleCardAuxClick}
@@ -1866,7 +1875,7 @@ function TaskCard({ task, progress, overrides, draggable, onClick, onContextMenu
 }
 
 function Column({
-    col, tasks, mobile, isResizing, widthStyle, overrides, progressMap,
+    col, tasks, mobile, isResizing, widthStyle, overrides, progressMap, closingIds,
     onCardClick, onCardContextMenu, onCardMarkDone, onCardCancel, onCardSetProgress, onCardDismissOverdue,
     onCardDragStart, onCardDragEnd,
     onDragOver, onDragLeave, onDrop,
@@ -1902,6 +1911,7 @@ function Column({
                         <TaskCard
                             task={t}
                             progress={progressMap ? progressMap[t.id] : 0}
+                            closing={!!(closingIds && closingIds.has(t.id))}
                             overrides={overrides}
                             draggable={!mobile}
                             onClick={(e) => onCardClick(t, e)}
@@ -2206,6 +2216,17 @@ function PlannerApp() {
     // withOrderUpdate seeds column order from the task list; reading it from a
     // ref guarantees the latest tasks rather than a possibly-stale closure.
     const allTasksRef = useRef([]);
+    // Cards being closed (✓/✕): they stay in place, faded and unclickable,
+    // until the note write finishes — so the card below can't slide under the
+    // pointer mid-click and get closed by a double/second click.
+    const [closingIds, setClosingIds] = useState(() => new Set());
+    // Note writes run one at a time so quick successive actions can't overlap.
+    const writeQueue = useRef(Promise.resolve());
+    const serialWrite = useCallback((fn) => {
+        const p = writeQueue.current.then(() => fn());
+        writeQueue.current = p.catch(() => {});
+        return p;
+    }, []);
     const [weekOffset, setWeekOffset] = useState(0);
     const [dayOffset, setDayOffset] = useState(0);
     const [viewMode, setViewMode] = useState(VIEW_MODES.WEEK);
@@ -2466,7 +2487,57 @@ function PlannerApp() {
         }
     }, [applyDateSuffixes, scanArchived, reload]);
 
-    /* Mark done: optimistic remove + per-note re-fetch to refresh kind indices. */
+    /* Close a one-off task (mode 'done' | 'cancel'). The card is marked
+       "closing" (faded, unclickable) but kept in its slot until the note write
+       finishes; only then is it removed and the cards below move up. Removing
+       it up front (the old behaviour) slid the next card under the pointer, so
+       a double-click or quick second click closed that card too. */
+    const closeTask = useCallback(async (task, mode) => {
+        setClosingIds(prev => new Set(prev).add(task.id));
+        const dropFromBoard = () => {
+            setAllTasks(prev => prev.filter(t => t.id !== task.id));
+            setPlannerData(prev => {
+                const next = { ...prev };
+                const oldDay = next[task.id];
+                delete next[task.id];
+                if (oldDay && next._order && next._order[oldDay]) {
+                    next._order = {
+                        ...next._order,
+                        [oldDay]: next._order[oldDay].filter(id => id !== task.id),
+                    };
+                }
+                if (next._progress && task.id in next._progress) {
+                    const nextProgress = { ...next._progress };
+                    delete nextProgress[task.id];
+                    next._progress = nextProgress;
+                }
+                return next;
+            });
+        };
+        try {
+            if (task.isAttributeTask) {
+                // #<label>=done / =cancelled on the note; no line rewrite or rescan.
+                await serialWrite(() => markAttributeTaskDone(task, mode === 'cancel' ? 'cancelled' : 'done'));
+                dropFromBoard();
+            } else {
+                // Rewrite the source line (index + text verified), then rescan the
+                // note to refresh its per-kind indices. If the backend had to fall
+                // back (note edited underneath us), do a full reload instead.
+                const res = await serialWrite(() => markTaskDone(task, theme.colorDoneText, task.text, mode));
+                dropFromBoard();
+                if (res && res.matched === false) await reload();
+                else await reloadNote(task.noteId);
+            }
+        } catch (err) {
+            console.error(`${mode === 'cancel' ? 'cancelTask' : 'markDone'}:`, err);
+            alert(`${mode === 'cancel' ? 'Cancel' : 'Mark done'} failed: ${err.message || err}`);
+            await reload();
+        } finally {
+            setClosingIds(prev => { const n = new Set(prev); n.delete(task.id); return n; });
+        }
+    }, [reload, reloadNote, theme, serialWrite]);
+
+    /* Mark done: recurring → advance date; one-off → closeTask. */
     const markDone = useCallback(async (task) => {
         // Recurring tasks don't get marked DONE: completion advances the due
         // date along the cadence grid (see nextRecurDate), relocates the card,
@@ -2496,93 +2567,17 @@ function PlannerApp() {
             return;
         }
 
-        // One-off: remove optimistically from the board, then persist.
-        setAllTasks(prev => prev.filter(t => t.id !== task.id));
-        setPlannerData(prev => {
-            const next = { ...prev };
-            const oldDay = next[task.id];
-            delete next[task.id];
-            if (oldDay && next._order && next._order[oldDay]) {
-                next._order = {
-                    ...next._order,
-                    [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                };
-            }
-            if (next._progress && task.id in next._progress) {
-                const nextProgress = { ...next._progress };
-                delete nextProgress[task.id];
-                next._progress = nextProgress;
-            }
-            return next;
-        });
-
-        try {
-            if (task.isAttributeTask) {
-                // Set #<label>=done on the note (e.g. #todo=done, #email=done).
-                // No inline rewrite or rescan needed — the label change is the
-                // only thing that happens, and the task is already off the board.
-                await markAttributeTaskDone(task);
-            } else {
-                // Inline task: rewrite the source line, then rescan the note to
-                // refresh its per-kind indices. We pass the raw text so the
-                // backend can verify it's rewriting the line the user saw; if it
-                // had to fall back (note edited underneath us) we do a full
-                // reload to resync every index rather than trust the single note.
-                const res = await markTaskDone(task, theme.colorDoneText, task.text);
-                if (res && res.matched === false) {
-                    await reload();
-                } else {
-                    await reloadNote(task.noteId);
-                }
-            }
-        } catch (err) {
-            console.error('markDone:', err);
-            alert(`Mark done failed: ${err.message || err}`);
-            await reload();
-        }
-    }, [reload, reloadNote, theme]);
+        // One-off: rewrite the source line (see closeTask).
+        await closeTask(task, 'done');
+    }, [closeTask]);
 
     /* Cancel (✕): close the task without completing it. Inline tasks are
        rewritten to a greyed, struck-through CANCELLED line; attribute tasks get
        #<label>=cancelled. Unlike ✓, this also applies to recurring tasks — the
        source line is rewritten, which ends the recurrence. */
     const cancelTask = useCallback(async (task) => {
-        setAllTasks(prev => prev.filter(t => t.id !== task.id));
-        setPlannerData(prev => {
-            const next = { ...prev };
-            const oldDay = next[task.id];
-            delete next[task.id];
-            if (oldDay && next._order && next._order[oldDay]) {
-                next._order = {
-                    ...next._order,
-                    [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                };
-            }
-            if (next._progress && task.id in next._progress) {
-                const nextProgress = { ...next._progress };
-                delete nextProgress[task.id];
-                next._progress = nextProgress;
-            }
-            return next;
-        });
-
-        try {
-            if (task.isAttributeTask) {
-                await markAttributeTaskDone(task, 'cancelled');
-            } else {
-                const res = await markTaskDone(task, theme.colorDoneText, task.text, 'cancel');
-                if (res && res.matched === false) {
-                    await reload();
-                } else {
-                    await reloadNote(task.noteId);
-                }
-            }
-        } catch (err) {
-            console.error('cancelTask:', err);
-            alert(`Cancel failed: ${err.message || err}`);
-            await reload();
-        }
-    }, [reload, reloadNote, theme]);
+        await closeTask(task, 'cancel');
+    }, [closeTask]);
 
     /* Dismiss an overdue badge: clear the stored schedule so the task drops
        back to the backlog as unscheduled. */
@@ -2592,7 +2587,7 @@ function PlannerApp() {
     const syncDateToSource = useCallback(async (task, targetIso) => {
         if (!task || task.isAttributeTask) return;
         try {
-            const res = await rewriteTaskDate(task, targetIso || null, task.text);
+            const res = await serialWrite(() => rewriteTaskDate(task, targetIso || null, task.text));
             if (!res || !res.ok) {
                 if (res && res.matched === false) await reload();   // note shifted: resync
                 return;
@@ -2607,7 +2602,7 @@ function PlannerApp() {
         } catch (err) {
             console.error('syncDateToSource:', err);
         }
-    }, [reload, reloadNote]);
+    }, [reload, reloadNote, serialWrite]);
 
     const dismissOverdue = useCallback((task) => {
         setPlannerData(prev => {
@@ -3214,6 +3209,7 @@ function PlannerApp() {
                             widthStyle={widthStyle}
                             overrides={colorOverrides}
                             progressMap={plannerData._progress}
+                            closingIds={closingIds}
                             insertMarkerBeforeId={marker}
                             onCardClick={onCardClick}
                             onCardContextMenu={openCardContextMenu}

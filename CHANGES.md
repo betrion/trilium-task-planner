@@ -32,3 +32,15 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
   EMAIL and CANCELLED styling, a click-the-prefix kind menu (edit and read-only mode), coloured and clickable `@date`
   tokens with a reschedule menu, close-date stamps, `#plannerdata` synchronisation, and a "N today · M overdue" count
   on the planner's toolbar launcher. See the README.
+
+## 2026-11-30 (later) — betrion
+
+### planner/planner.jsx — fix: ✓ sometimes also closed the card below
+- Cause: the card was removed from the board *before* the note write. The card below slid up under the pointer,
+  so the second click of a double-click, or a quick follow-up click, landed on its ✓. This bug was inherited from
+  the original planner.
+- A card being closed (✓/✕) now stays in its slot, faded and unclickable, until the write finishes. Only then is it
+  removed.
+- The second click of a double-click on ✓ is ignored, and ✓ clicks within 400 ms of the previous one are ignored too.
+  This matters for recurring cards, which still move away immediately.
+- Note writes (done, cancel, date rewrites) are queued so they never overlap.
