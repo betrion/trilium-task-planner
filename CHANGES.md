@@ -44,3 +44,8 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
 - The second click of a double-click on ✓ is ignored, and ✓ clicks within 400 ms of the previous one are ignored too.
   This matters for recurring cards, which still move away immediately.
 - Note writes (done, cancel, date rewrites) are queued so they never overlap.
+- Follow-up: the column also re-flows after a close (cards slide up, or *down* when the column is scrolled to the
+  bottom). So a later click, past the 400 ms window, could still hit whatever card had moved under a stationary mouse.
+  Now, after a card leaves its slot, clicks on cards (✓, ✕ and opening the note) are ignored until the mouse really
+  moves (more than 4 px; Chrome's synthetic re-layout mousemoves don't count). Touch and pen taps are unaffected.
+  Reproduced and verified in the browser with a throwaway test note.

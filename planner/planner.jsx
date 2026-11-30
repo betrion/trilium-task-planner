@@ -1720,6 +1720,26 @@ function renderTaskText(text) {
 
 let lastDoneClickAt = 0;   // shared across cards: see handleDone
 
+/* After a card leaves its slot (closed, or a recurring card moved on) the
+   column re-flows — cards slide up, or down when the column is scrolled to the
+   bottom — so a different card ends up under a stationary pointer. Until the
+   mouse actually moves, clicks on cards (✓, ✕, open) are ignored, so that card
+   can't be closed or opened by a click aimed at the one that just left.
+   Chrome also fires synthetic mousemoves on re-layout at the same position;
+   those are ignored by requiring a few pixels of real movement. */
+let pointerSettled = true;
+let settleOrigin = null;
+function unsettlePointer() { pointerSettled = false; settleOrigin = null; }
+document.addEventListener('mousemove', (e) => {
+    if (pointerSettled) return;
+    if (!settleOrigin) { settleOrigin = [e.screenX, e.screenY]; return; }
+    if (Math.abs(e.screenX - settleOrigin[0]) + Math.abs(e.screenY - settleOrigin[1]) > 4) pointerSettled = true;
+}, true);
+// Touch/pen have no hover and no stray-pointer problem: a tap is deliberate.
+document.addEventListener('pointerdown', (e) => {
+    if (e.pointerType && e.pointerType !== 'mouse') pointerSettled = true;
+}, true);
+
 function TaskCard({ task, progress, closing, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
     const [working, setWorking] = useState(false);
     // Two-click cancel: first click arms the ✕ (turns red), a second click
@@ -1732,7 +1752,7 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
         // Only a primary-button click opens the source note. Right-click is
         // reserved for the move menu, and aux-clicks must not fall through to
         // the normal open-note handler.
-        if (e.button !== 0 || e.defaultPrevented) {
+        if (e.button !== 0 || e.defaultPrevented || !pointerSettled) {
             e.preventDefault();
             e.stopPropagation();
             return;
@@ -1759,7 +1779,7 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
         // Ignore the 2nd click of a double-click, clicks on a card that is
         // already being closed, and a ✓ click within 400 ms of the previous one
         // (a recurring card moves away at once, so the next card slides up).
-        if (working || closing || e.detail > 1) return;
+        if (working || closing || e.detail > 1 || !pointerSettled) return;
         if (Date.now() - lastDoneClickAt < 400) return;
         lastDoneClickAt = Date.now();
         setWorking(true);
@@ -1774,7 +1794,7 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
 
     const handleCancel = async (e) => {
         e.stopPropagation();
-        if (working || closing || !onCancel) return;
+        if (working || closing || !onCancel || !pointerSettled) return;
         if (!armed) {
             setArmed(true);
             clearTimeout(armTimer.current);
@@ -2495,6 +2515,7 @@ function PlannerApp() {
     const closeTask = useCallback(async (task, mode) => {
         setClosingIds(prev => new Set(prev).add(task.id));
         const dropFromBoard = () => {
+            unsettlePointer();
             setAllTasks(prev => prev.filter(t => t.id !== task.id));
             setPlannerData(prev => {
                 const next = { ...prev };
@@ -2544,6 +2565,7 @@ function PlannerApp() {
         // and leaves the source line intact so it recurs. Only #plannerdata
         // changes — no note write, no re-scan.
         if (task.interval) {
+            unsettlePointer();   // the card moves away at once
             const todayIso = toLocalIsoDate(todayBase());
             setPlannerData(prev => {
                 let next = { ...prev };
