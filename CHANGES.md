@@ -74,3 +74,9 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
 ### highlighter/task-highlighter.js
 - The toolbar count refreshes about 2 s after any note or attribute change, using the same event hook. Clearing overdue
   tasks in the planner, or changing tasks anywhere else, updates the badge.
+- **"Clear this week / workweek / day" now follows the @date workflow.** Every task on the visible days goes back to the
+  Backlog, and its `@date` is removed from the source line. Before, only the saved schedule was cleared, so the next scan
+  re-pinned the tasks from their text. The confirmation says exactly what will happen ("Moves N tasks back to the
+  Backlog and removes the @date from M task lines in your notes"). All lines are rewritten first and `#plannerdata` is
+  cleaned once at the end, so a real-time re-fetch in between can't re-pin a line from its old date.
+  Verified in the browser on a throwaway week (Jan 2027).

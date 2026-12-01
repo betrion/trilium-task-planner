@@ -3103,18 +3103,67 @@ function PlannerApp() {
         });
     }, []);
 
-    const confirmClearVisible = useCallback(() => {
+    /* Clear the visible days: every task scheduled on them goes back to the
+       Backlog — the #plannerdata entry is dropped AND the @date is removed from
+       its source line (same as dragging the card to Backlog), so the next scan
+       can't pin it straight back from the text. */
+    const confirmClearVisible = useCallback(async () => {
         if (!pendingClear) return;
         const keys = new Set(pendingClear.keys);
+        const affected = allTasks.filter(t => keys.has(plannerData[t.id]));
         setPlannerData(prev => {
             const next = { ...prev };
-            for (const t of allTasks) {
-                if (keys.has(next[t.id])) delete next[t.id];
+            for (const t of affected) delete next[t.id];
+            if (next._order) {
+                const order = { ...next._order };
+                for (const k of keys) delete order[k];
+                next._order = order;
             }
             return next;
         });
         setPendingClear(null);
-    }, [allTasks, pendingClear]);
+        unsettlePointer();
+
+        // Rewrite every source line first, then clean #plannerdata ONCE at the
+        // end (old and new ids). Re-keying per task (as a single drag does) is
+        // unsafe here: a real-time re-fetch between two rewrites can re-pin a
+        // not-yet-rewritten line from its old @date, and a re-key would carry
+        // that stale pin over to the new id.
+        const pairs = [];
+        for (const t of affected) {
+            if (t.isAttributeTask) { pairs.push([t.id, t.id]); continue; }
+            try {
+                const res = await serialWrite(() => rewriteTaskDate(t, null, t.text));
+                const newId = res && res.ok && res.changed ? taskIdFor(t.noteId, t.kind, res.text) : t.id;
+                pairs.push([t.id, newId]);
+            } catch (err) {
+                console.error('clear: rewrite failed for', t.id, err);
+                pairs.push([t.id, t.id]);
+            }
+        }
+        setPlannerData(prev => {
+            const next = { ...prev };
+            const ids = new Set();
+            for (const [oldId, newId] of pairs) {
+                ids.add(oldId); ids.add(newId);
+                delete next[oldId];
+                delete next[newId];
+                if (next._progress && oldId in next._progress && oldId !== newId) {
+                    next._progress = { ...next._progress, [newId]: next._progress[oldId] };
+                    delete next._progress[oldId];
+                }
+            }
+            if (next._order) {
+                const order = {};
+                for (const k in next._order) {
+                    order[k] = keys.has(k) ? [] : next._order[k].filter(id => !ids.has(id));
+                }
+                next._order = order;
+            }
+            return next;
+        });
+        for (const noteId of new Set(affected.map(t => t.noteId))) await reloadNote(noteId);
+    }, [allTasks, plannerData, pendingClear, serialWrite, reloadNote]);
 
     const cancelClearVisible = useCallback(() => {
         setPendingClear(null);
@@ -3337,7 +3386,16 @@ function PlannerApp() {
                     <div class="pl-confirm-dialog" onClick={(e) => e.stopPropagation()}>
                         <div class="pl-confirm-title">Clear this {pendingClear.scopeLabel}?</div>
                         <div class="pl-confirm-body">
-                            This removes the visible planning assignments only. The tasks stay in their source notes and unplanned tasks are not deleted.
+                            {(() => {
+                                const keys = new Set(pendingClear.keys);
+                                const affected = allTasks.filter(t => keys.has(plannerData[t.id]));
+                                const lines = affected.filter(t => !t.isAttributeTask && /(^|\s)@\S/.test(t.text)).length;
+                                return affected.length
+                                    ? `Moves ${affected.length} task${affected.length === 1 ? '' : 's'} back to the Backlog`
+                                      + (lines ? ` and removes the @date from ${lines} task line${lines === 1 ? '' : 's'} in your notes.` : '.')
+                                      + ' Nothing is deleted.'
+                                    : 'Nothing is scheduled on these days.';
+                            })()}
                         </div>
                         <div class="pl-confirm-actions">
                             <button class="pl-btn muted" onClick={cancelClearVisible}>Cancel</button>
