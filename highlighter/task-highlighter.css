@@ -95,10 +95,23 @@ body.task-prefix-hover .ck-content[contenteditable="true"] { cursor: pointer; }
 }
 
 
-/* @date tokens — CSS Highlight API ranges registered by JS (read + edit mode) */
-::highlight(task-date-overdue) { color: #e74c3c; background-color: #e74c3c22; }
-::highlight(task-date-today)   { color: #ed7a2a; background-color: #ed7a2a22; }
-::highlight(task-date-future)  { color: #348cbb; }
+/* Task tokens — CSS Highlight API ranges registered by JS (read + edit mode) */
+::highlight(task-tok-overdue)  { color: #e74c3c; background-color: #e74c3c22; }
+::highlight(task-tok-today)    { color: #ed7a2a; background-color: #ed7a2a22; }
+::highlight(task-tok-future)   { color: #348cbb; }
+::highlight(task-tok-prio1)    { color: #fff; background-color: #e74c3c; }
+::highlight(task-tok-prio2)    { color: #fff; background-color: #ed7a2a; }
+::highlight(task-tok-prio3)    { color: #fff; background-color: #7f8c8d; }
+::highlight(task-tok-progress) { color: #42ae2e; background-color: #42ae2e22; }
+::highlight(task-tok-recur)    { color: #008080; }
+
+/* Hover explanation for a token (built by JS) */
+.task-token-tip {
+    position: fixed; z-index: 10001; display: none; pointer-events: none;
+    max-width: 320px; padding: 4px 8px; border-radius: 5px;
+    background: var(--tooltip-background-color, #222); color: var(--tooltip-text-color, #fff);
+    font-size: 12px; line-height: 1.3; box-shadow: 0 2px 8px rgba(0,0,0,.3);
+}
 
 
 /* Toolbar: "N today · M overdue" on the Weekly Planner launcher */

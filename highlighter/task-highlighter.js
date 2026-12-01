@@ -5,7 +5,7 @@
  * Licensed under the GNU General Public License v3.0 (see LICENSE).
  */
 
-// Task Prefix Highlighter (+ kind menu, date menu, close stamps, toolbar count)
+// Task Prefix Highlighter (+ kind menu, date menu, tooltips, toolbar count)
 //
 // Read mode  : wraps the prefix word in <code class="task-prefix"> (chip)
 // Both modes : data-task-kind on each task paragraph — edit-mode left border,
@@ -13,16 +13,19 @@
 // Both modes : click the prefix → kind menu (TODO / CHECK / … / DONE / CANCELLED,
 //              plus "Schedule…"). DONE/CANCELLED add a "✓ YYYY-MM-DD" /
 //              "✕ YYYY-MM-DD" close stamp; reopening removes it.
-// Both modes : @date tokens coloured (overdue red / today orange / future blue)
-//              via the CSS Highlight API (no DOM changes, safe in the editor).
-//              Click a date → reschedule menu.
+// Both modes : task tokens are coloured via the CSS Highlight API (no DOM
+//              changes, safe in the editor) and explained on hover:
+//                @date  overdue red / today orange / later blue — click to reschedule
+//                !1 !2 !3  priority      [40%]  progress      ~1w  recurrence
+// Edit mode  : typing "@today " / "@tomorrow " / "@mon " … turns it into a
+//              fixed date (@2026-12-01) so the line keeps meaning that day.
 // Toolbar    : the "Weekly Planner" launcher shows "N today · M overdue".
 //
+// The note text is the only source of truth — the planner reads the same
+// tokens (there is no separate planner state to keep in sync).
 // Edit mode writes through the CKEditor model (undoable). Read-only mode
 // rewrites the saved note HTML via the backend, locating the line by position
-// and verifying its text first. Both keep #plannerdata in step: the planner
-// ignores @date text once a task is scheduled, and task ids embed the kind and
-// first 48 chars, so rescheduling / kind changes re-key or re-date the entry.
+// and verifying its text first.
 
 const PREFIXES = ['TODO', 'CHECK', 'DEFER', 'IDEA', 'TOREAD', 'EMAIL', 'DONE', 'CANCELLED'];
 const MENU_ORDER = ['TODO', 'CHECK', 'DEFER', 'IDEA', 'TOREAD', 'EMAIL', 'DONE', 'CANCELLED'];
@@ -67,41 +70,6 @@ function prettyIso(iso) {
     const [y, m, d] = iso.split('-').map(Number);
     const dt = new Date(y, m - 1, d);
     return `${DAY_NAMES[dt.getDay()]} ${d} ${MONTHS[m - 1]}`;
-}
-
-/* ── Planner task id (mirrors flattenGroups in planner.jsx) ─────────── */
-
-function slugOf(text) {
-    return text
-        .replace(/(^|\s)~\d+[dw](?=\s|$)/g, ' ')
-        .trim()
-        .replace(/\s+/g, '_')
-        .slice(0, 48);
-}
-function plannerId(noteId, kind, text) {
-    return `${noteId}::${kind}::${slugOf(text)}`;
-}
-const collapse = s => (s || '').replace(/\s+/g, ' ').trim();
-
-// Task body text as the planner sees it: text after the prefix, up to the
-// first <br>, excluding nested lists and the read-mode chip.
-function blockTaskText(block, kind) {
-    let out = '';
-    const walk = (node) => {
-        for (const n of node.childNodes) {
-            if (n.nodeType === 3) { out += n.textContent; continue; }
-            if (n.nodeType !== 1) continue;
-            if (n.tagName === 'BR') return true;
-            if (n.tagName === 'UL' || n.tagName === 'OL') continue;
-            if (n.matches && n.matches('code.task-prefix')) continue;
-            if (walk(n)) return true;
-        }
-        return false;
-    };
-    walk(block);
-    let t = out.replace(/^\s+/, '');
-    if (kind && t.startsWith(kind)) t = t.slice(kind.length);
-    return collapse(t);
 }
 
 /* ── Generic DOM helpers ───────────────────────────────────────────── */
@@ -161,52 +129,90 @@ function highlight(area) {
     });
 }
 
-/* ── @date colouring (CSS Highlight API) ───────────────────────────── */
+/* ── Token colouring + hover (CSS Highlight API) ───────────────────── */
 
 const HL_OK = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined';
-const dateHits = new Map();   // area -> [{ range, block, node, start, end, token, bucket }]
+const HL_BUCKETS = ['overdue', 'today', 'future', 'prio1', 'prio2', 'prio3', 'progress', 'recur'];
+// area -> [{ range, block, node, start, end, token, type, bucket }]
+//   type: 'date' | 'prio' | 'progress' | 'recur'
+const tokenHits = new Map();
 
 function rebuildHighlights() {
     if (!HL_OK) return;
-    const sets = { overdue: new Highlight(), today: new Highlight(), future: new Highlight() };
-    for (const [area, hits] of dateHits) {
-        if (!area.isConnected) { dateHits.delete(area); continue; }
+    const sets = {};
+    for (const b of HL_BUCKETS) sets[b] = new Highlight();
+    for (const [area, hits] of tokenHits) {
+        if (!area.isConnected) { tokenHits.delete(area); continue; }
         hits.forEach(h => sets[h.bucket].add(h.range));
     }
-    for (const b in sets) CSS.highlights.set(`task-date-${b}`, sets[b]);
+    for (const b in sets) CSS.highlights.set(`task-tok-${b}`, sets[b]);
 }
 
-function colourDates(area) {
+/* Hover text for a token — same wording as the planner cards. */
+function describeToken(token) {
+    const t = String(token || '');
+    let m;
+    if ((m = t.match(/^@(\S+)$/))) {
+        const iso = resolveToken(m[1]);
+        if (!iso) return null;
+        const [y, mo, d] = iso.split('-').map(Number);
+        const dt = new Date(y, mo - 1, d);
+        const diff = Math.round((dt.getTime() - todayDate().getTime()) / 86400000);
+        const when = diff === 0 ? 'today' : diff === 1 ? 'tomorrow' : diff === -1 ? 'yesterday'
+            : diff > 0 ? `in ${diff} days` : `overdue by ${-diff} days`;
+        return `Due ${prettyIso(iso)} · ${when} — click to reschedule`;
+    }
+    if ((m = t.match(/^~(\d+)([dw])$/))) {
+        const n = parseInt(m[1], 10);
+        const word = m[2] === 'w' ? 'week' : 'day';
+        return n === 1 ? `Repeats every ${word}` : `Repeats every ${n} ${word}s`;
+    }
+    if ((m = t.match(/^!([1-3])$/))) return `Priority ${m[1]}${m[1] === '1' ? ' (highest)' : m[1] === '3' ? ' (lowest)' : ''}`;
+    if ((m = t.match(/^\[(\d{1,3})%\]$/))) return `${m[1]}% complete`;
+    return null;
+}
+
+function colourTokens(area) {
     const hits = [];
     const t = todayIso();
     area.querySelectorAll('[data-task-kind]').forEach(block => {
         const k = block.getAttribute('data-task-kind');
         if (k === 'done' || k === 'cancelled') return;
         for (const node of ownTextNodes(block)) {
-            const re = /(^|\s)@(\S+)/g;
+            const re = /(^|\s)(@\S+|![1-3](?=\s|$)|\[\d{1,3}%\](?=\s|$)|~\d+[dw](?=\s|$))/g;
             let m;
             while ((m = re.exec(node.textContent)) !== null) {
-                const iso = resolveToken(m[2]);
-                if (!iso) continue;
+                const token = m[2];
+                let type, bucket;
+                if (token[0] === '@') {
+                    const iso = resolveToken(token.slice(1));
+                    if (!iso) continue;
+                    type = 'date';
+                    bucket = iso < t ? 'overdue' : iso === t ? 'today' : 'future';
+                } else if (token[0] === '!') {
+                    type = 'prio'; bucket = `prio${token[1]}`;
+                } else if (token[0] === '[') {
+                    type = 'progress'; bucket = 'progress';
+                } else {
+                    type = 'recur'; bucket = 'recur';
+                }
                 const start = m.index + m[1].length;
-                const end = start + 1 + m[2].length;
+                const end = start + token.length;
                 const range = document.createRange();
                 range.setStart(node, start);
                 range.setEnd(node, end);
-                hits.push({
-                    range, block, node, start, end, token: m[2],
-                    bucket: iso < t ? 'overdue' : iso === t ? 'today' : 'future',
-                });
+                hits.push({ range, block, node, start, end, token: type === 'date' ? token.slice(1) : token, type, bucket });
             }
         }
     });
-    dateHits.set(area, hits);
+    tokenHits.set(area, hits);
     rebuildHighlights();
 }
 
-function dateHitAt(area, e) {
-    const hits = dateHits.get(area) || [];
+function tokenHitAt(area, e, type) {
+    const hits = tokenHits.get(area) || [];
     for (const h of hits) {
+        if (type && h.type !== type) continue;
         if (!h.node.isConnected) continue;
         for (const r of h.range.getClientRects()) {
             if (e.clientX >= r.left - 1 && e.clientX <= r.right + 1 &&
@@ -214,6 +220,69 @@ function dateHitAt(area, e) {
         }
     }
     return null;
+}
+const dateHitAt = (area, e) => tokenHitAt(area, e, 'date');
+
+/* One shared tooltip element, shown after a short hover over a token. */
+let tipEl = null;
+let tipTimer = null;
+let tipKey = null;
+function hideTip() {
+    clearTimeout(tipTimer);
+    tipKey = null;
+    if (tipEl) tipEl.style.display = 'none';
+}
+function showTipFor(hit) {
+    const key = hit.range;
+    if (tipKey === key) return;
+    hideTip();
+    tipKey = key;
+    tipTimer = setTimeout(() => {
+        const text = describeToken(hit.type === 'date' ? `@${hit.token}` : hit.token);
+        if (!text || !hit.node.isConnected) return;
+        if (!tipEl) {
+            tipEl = document.createElement('div');
+            tipEl.className = 'task-token-tip';
+            document.body.appendChild(tipEl);
+        }
+        tipEl.textContent = text;
+        tipEl.style.display = 'block';
+        const r = hit.range.getBoundingClientRect();
+        const w = tipEl.offsetWidth;
+        tipEl.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2))}px`;
+        tipEl.style.top = `${r.top - tipEl.offsetHeight - 6 < 8 ? r.bottom + 6 : r.top - tipEl.offsetHeight - 6}px`;
+    }, 250);
+}
+
+/* Edit mode: right after "@today " / "@tomorrow " / "@mon " … is typed (the
+   space completes the token), replace it with the fixed date through the
+   editor model — undoable with Ctrl+Z like any edit. */
+const RELATIVE_TYPED_RE = /(^|\s)@(today|tomorrow|mon|tue|wed|thu|fri|sat|sun)\s$/i;
+async function fixRelativeDateAtCaret(area) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+    const node = sel.focusNode;
+    if (!node || node.nodeType !== 3 || !area.contains(node)) return;
+    const block = node.parentElement && node.parentElement.closest('p, li');
+    if (!block || !block.hasAttribute('data-task-kind')) return;
+    const before = node.textContent.slice(0, sel.focusOffset).replace(/\u00a0/g, ' ');
+    const m = before.match(RELATIVE_TYPED_RE);
+    if (!m) return;
+    const iso = resolveToken(m[2]);
+    if (!iso) return;
+    const start = sel.focusOffset - m[0].length + m[1].length + 1;   // after the "@"
+    const end = start + m[2].length;
+    const editor = await getEditor(area);
+    if (!editor) return;
+    const ms = modelPos(editor, node, start);
+    const me = modelPos(editor, node, end);
+    if (!ms || !me) return;
+    editor.model.change(writer => {
+        const n = ms.textNode || ms.nodeAfter;
+        const attrs = n && n.getAttributes ? Object.fromEntries(n.getAttributes()) : {};
+        writer.remove(writer.createRange(ms, me));
+        writer.insertText(iso, attrs, ms);
+    });
 }
 
 /* ── Prefix hit test (edit mode: prefix is plain text) ─────────────── */
@@ -237,42 +306,6 @@ function prefixHit(area, e) {
     if (e.clientX < rect.left - pad || e.clientX > rect.right + pad ||
         e.clientY < rect.top - pad || e.clientY > rect.bottom + pad) return null;
     return { kind, block, tn, lead, rect };
-}
-
-/* ── #plannerdata sync ─────────────────────────────────────────────── */
-
-// Move/re-date/remove a planner entry.
-//   newId null      → task closed: drop entry, order, progress
-//   date undefined  → keep the old scheduled date under newId
-//   date null       → unschedule (back to Backlog)
-//   date 'YYYY-MM-DD' → schedule to that day
-async function syncPlanner(oldId, newId, date) {
-    if (!oldId) return;
-    try {
-        await api.runOnBackend((oldId, newId, date) => {
-            const note = api.getNoteWithLabel('plannerdata');
-            if (!note) return;
-            let d;
-            try { d = JSON.parse(note.getContent() || '{}'); } catch (e) { return; }
-            const keep = date === '__keep__';
-            const oldDate = d[oldId];
-            const prog = d._progress ? d._progress[oldId] : undefined;
-            delete d[oldId];
-            if (d._order) {
-                for (const k in d._order) d._order[k] = d._order[k].filter(x => x !== oldId);
-            }
-            if (d._progress) delete d._progress[oldId];
-            if (newId) {
-                const nd = keep ? oldDate : date;
-                if (nd) d[newId] = nd; else delete d[newId];
-                if (prog && d._progress) d._progress[newId] = prog;
-            }
-            note.setContent(JSON.stringify(d, null, 2));
-        }, [oldId, newId || null, date === undefined ? '__keep__' : date]);
-    } catch (err) {
-        console.error('task planner sync:', err);
-    }
-    scheduleCountRefresh(500);
 }
 
 function activeNoteId() {
@@ -315,8 +348,6 @@ async function changeKindEditor(area, hit, newKind) {
     const editor = await getEditor(area);
     if (!editor) { api.showError && api.showError("Task kind: couldn't reach the editor"); return; }
     const oldKind = hit.kind;
-    const noteId = activeNoteId();
-    const text = blockTaskText(hit.block, oldKind);
 
     const start = modelPos(editor, hit.tn, hit.lead);
     const end = modelPos(editor, hit.tn, hit.lead + oldKind.length);
@@ -346,21 +377,12 @@ async function changeKindEditor(area, hit, newKind) {
         }
     });
     editor.editing.view.focus();
-
-    if (noteId && !CLOSED.includes(oldKind)) {
-        await syncPlanner(plannerId(noteId, oldKind, text),
-            CLOSED.includes(newKind) ? null : plannerId(noteId, newKind, text));
-    }
 }
 
 // op: { type: 'set', iso } | { type: 'remove' }; hit is a dateHit or null (add)
 async function changeDateEditor(area, block, kind, dHit, op) {
     const editor = await getEditor(area);
     if (!editor) { api.showError && api.showError("Task date: couldn't reach the editor"); return; }
-    const noteId = activeNoteId();
-    const oldText = blockTaskText(block, kind);
-    const newText = applyDateToText(oldText, dHit ? dHit.token : null, op);
-
     if (dHit) {
         let s = dHit.start, e = dHit.end;
         if (op.type === 'remove') {
@@ -386,20 +408,6 @@ async function changeDateEditor(area, block, kind, dHit, op) {
         });
     }
     editor.editing.view.focus();
-
-    if (noteId) {
-        await syncPlanner(plannerId(noteId, kind, oldText), plannerId(noteId, kind, newText),
-            op.type === 'set' ? op.iso : null);
-    }
-}
-
-// Same edit applied to the planner-visible text, for computing the new id.
-function applyDateToText(text, token, op) {
-    if (token) {
-        const re = new RegExp(`(^|\\s)@${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`);
-        return collapse(op.type === 'set' ? text.replace(re, `$1@${op.iso}`) : text.replace(re, '$1'));
-    }
-    return op.type === 'set' ? collapse(`${text} @${op.iso}`) : text;
 }
 
 /* ── Read-only mode: rewrite the saved HTML ────────────────────────── */
@@ -492,8 +500,7 @@ async function rewriteSource(area, block, mutate) {
 
 async function changeKindReadOnly(area, block, oldKind, newKind) {
     try {
-        const text = blockTaskText(block, oldKind);
-        const noteId = await rewriteSource(area, block, (doc, src) => {
+        await rewriteSource(area, block, (doc, src) => {
             stripClosed(src);
             const tn = firstTextNode(src, doc);
             const lead = tn ? tn.textContent.length - tn.textContent.trimStart().length : 0;
@@ -505,10 +512,6 @@ async function changeKindReadOnly(area, block, oldKind, newKind) {
                 applyClosed(doc, src, newKind);
             }
         });
-        if (!CLOSED.includes(oldKind)) {
-            await syncPlanner(plannerId(noteId, oldKind, text),
-                CLOSED.includes(newKind) ? null : plannerId(noteId, newKind, text));
-        }
     } catch (err) {
         console.error('task kind (read-only):', err);
         api.showError && api.showError(`Task kind change failed: ${err.message || err}`);
@@ -517,9 +520,7 @@ async function changeKindReadOnly(area, block, oldKind, newKind) {
 
 async function changeDateReadOnly(area, block, kind, dHit, op) {
     try {
-        const oldText = blockTaskText(block, kind);
-        const newText = applyDateToText(oldText, dHit ? dHit.token : null, op);
-        const noteId = await rewriteSource(area, block, (doc, src) => {
+        await rewriteSource(area, block, (doc, src) => {
             if (dHit) {
                 const re = new RegExp(`(^|\\s)@${dHit.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`);
                 const node = ownTextNodes(src, doc).find(n => re.test(n.textContent));
@@ -531,8 +532,6 @@ async function changeDateReadOnly(area, block, kind, dHit, op) {
                 appendToLine(doc, src, ` @${op.iso}`);
             }
         });
-        await syncPlanner(plannerId(noteId, kind, oldText), plannerId(noteId, kind, newText),
-            op.type === 'set' ? op.iso : null);
     } catch (err) {
         console.error('task date (read-only):', err);
         api.showError && api.showError(`Task date change failed: ${err.message || err}`);
@@ -620,7 +619,7 @@ function kindMenuItems(current, onKind, onSchedule) {
 
 // First resolvable @date hit on the block's own line, if any.
 function blockDateHit(area, block) {
-    return (dateHits.get(area) || []).find(h => h.block === block) || null;
+    return (tokenHits.get(area) || []).find(h => h.block === block && h.type === 'date') || null;
 }
 
 document.addEventListener('mousedown', e => {
@@ -628,6 +627,7 @@ document.addEventListener('mousedown', e => {
 }, true);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
 document.addEventListener('scroll', e => {
+    hideTip();
     if (menuEl && !menuEl.contains(e.target)) closeMenu();
 }, true);
 
@@ -678,10 +678,15 @@ function attachMenus(area) {
         openMenu(rect, kindMenuItems(kind, onKind, onSchedule));
     });
     area.addEventListener('mousemove', e => {
-        const over = !!dateHitAt(area, e) || !!prefixHit(area, e);
-        document.body.classList.toggle('task-prefix-hover', over);
+        const tok = tokenHitAt(area, e);
+        if (tok) showTipFor(tok); else hideTip();
+        const over = (tok && tok.type === 'date') || !!prefixHit(area, e);
+        document.body.classList.toggle('task-prefix-hover', !!over);
     });
-    area.addEventListener('mouseleave', () => document.body.classList.remove('task-prefix-hover'));
+    area.addEventListener('mouseleave', () => { hideTip(); document.body.classList.remove('task-prefix-hover'); });
+    area.addEventListener('keyup', e => {
+        if (e.key === ' ' && area.getAttribute('contenteditable') === 'true') fixRelativeDateAtCaret(area);
+    });
 }
 
 /* ── Toolbar count on the Weekly Planner launcher ──────────────────── */
@@ -696,40 +701,44 @@ function scheduleCountRefresh(delay = 0) {
 
 async function refreshCount() {
     try {
+        // Text-only: each row is [isoDateOrNull, dateTokenOrNull]. Scope comes
+        // from the planner note (#taskPlanner: #plannerScopeMode + ~plannerScope),
+        // falling back to a legacy #plannerConfig note if one still exists.
         const rows = await api.runOnBackend((kinds, attrLabels) => {
-            const stateNote = api.getNoteWithLabel('plannerdata');
-            const cfgNote = api.getNoteWithLabel('plannerConfig');
-            let data = {};
-            try { data = JSON.parse((stateNote && stateNote.getContent()) || '{}'); } catch (e) { data = {}; }
-            let cfg = { mode: 'exclude', subtrees: [] };
-            try {
-                const raw = cfgNote && cfgNote.getContent();
-                if (raw) {
-                    const p = JSON.parse(raw);
-                    cfg = { mode: p.mode === 'include' ? 'include' : 'exclude', subtrees: Array.isArray(p.subtrees) ? p.subtrees : [] };
-                }
-            } catch (e) { /* defaults */ }
+            const planner = api.getNoteWithLabel('taskPlanner');
+            const legacyCfg = api.getNoteWithLabel('plannerConfig');
+            const legacyState = api.getNoteWithLabel('plannerdata');
+            let cfg = { mode: 'exclude', roots: [] };
+            const rel = planner ? planner.getRelations('plannerScope').map(r => r.value).filter(Boolean) : [];
+            const modeLabel = planner ? planner.getLabelValue('plannerScopeMode') : null;
+            if (modeLabel || rel.length) {
+                cfg = { mode: modeLabel === 'include' ? 'include' : 'exclude', roots: rel };
+            } else if (legacyCfg) {
+                try {
+                    const p = JSON.parse(legacyCfg.getContent() || '{}');
+                    cfg = { mode: p.mode === 'include' ? 'include' : 'exclude',
+                            roots: (Array.isArray(p.subtrees) ? p.subtrees : []).map(x => x.noteId).filter(Boolean) };
+                } catch (e) { /* defaults */ }
+            }
             let includeArchived = true;
-            const sa = stateNote && stateNote.getLabelValue('wp_scan_archived');
+            const sa = [planner, legacyState].filter(Boolean).map(n => n.getLabelValue('wp_scan_archived')).find(v => v != null);
             if (sa != null && /^(false|no|0|off)$/i.test(String(sa).trim())) includeArchived = false;
 
             const sqlList = arr => arr.map(v => "'" + String(v).replace(/'/g, "''") + "'").join(',');
-            const roots = (cfg.subtrees || []).map(s => s.noteId).filter(Boolean);
-            if (cfg.mode === 'include' && !roots.length) return [];
-            const scope = new Set(roots);
-            let frontier = roots.slice();
+            if (cfg.mode === 'include' && !cfg.roots.length) return [];
+            const scope = new Set(cfg.roots);
+            let frontier = cfg.roots.slice();
             for (let depth = 0; depth < 50 && frontier.length; depth++) {
                 const kids = api.sql.getRows(`SELECT DISTINCT noteId FROM branches WHERE parentNoteId IN (${sqlList(frontier)}) AND isDeleted = 0`);
                 frontier = [];
                 for (const r of kids) if (!scope.has(r.noteId)) { scope.add(r.noteId); frontier.push(r.noteId); }
             }
-            const sys = new Set([stateNote && stateNote.noteId, cfgNote && cfgNote.noteId].filter(Boolean));
+            const sys = new Set([planner && planner.noteId, legacyCfg && legacyCfg.noteId, legacyState && legacyState.noteId].filter(Boolean));
             const inScope = id => !sys.has(id) && (!scope.size || (cfg.mode === 'include' ? scope.has(id) : !scope.has(id)));
 
             const cleanText = s => s.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
                 .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
                 .replace(/\s+/g, ' ').trim();
-            const slug = t => t.replace(/(^|\s)~\d+[dw](?=\s|$)/g, ' ').trim().replace(/\s+/g, '_').slice(0, 48);
             const tokenOf = t => { const m = t.match(/(^|\s)@(\S+)(?=\s|$)/); return m ? m[2].toLowerCase() : null; };
             const findRe = new RegExp(`(^|>|<br\\s*/?>)\\s*(${kinds.join('|')})\\s+([\\s\\S]*?)(?=</(?:p|li|div|h[1-6])>|<br\\s*/?>|$)`, 'g');
 
@@ -746,23 +755,20 @@ async function refreshCount() {
                 let m;
                 while ((m = findRe.exec(content)) !== null) {
                     const text = cleanText(m[3]);
-                    if (!text) continue;
-                    const id = `${row.noteId}::${m[2]}::${slug(text)}`;
-                    out.push([data[id] || null, tokenOf(text)]);
+                    if (text) out.push([null, tokenOf(text)]);
                 }
             }
             const seen = new Set();
             for (const label of attrLabels) {
                 for (const note of api.getNotesWithLabel(label)) {
                     if (seen.has(note.noteId)) continue;
-                    const v = note.getLabelValue(label);
+                    const v = note.getLabelValue(label) || '';
                     if (v === 'done' || v === 'cancelled') continue;
                     if (!includeArchived && note.hasLabel('archived')) continue;
                     if (!inScope(note.noteId)) continue;
                     seen.add(note.noteId);
-                    const title = note.title || '(no title)';
-                    const id = `${note.noteId}::ATTR::${label}::${title.trim().replace(/\s+/g, '_').slice(0, 48)}`;
-                    out.push([data[id] || null, tokenOf(title)]);
+                    const iso = (String(v).match(/(?:^|\s)@?(\d{4}-\d{2}-\d{2})(?=\s|$)/) || [])[1] || null;
+                    out.push([iso, iso ? null : tokenOf(note.title || '')]);
                 }
             }
             return out;
@@ -827,7 +833,7 @@ function renderBadge() {
 
 function processArea(area) {
     highlight(area);
-    colourDates(area);
+    colourTokens(area);
 }
 
 function checkAreas() {
@@ -888,4 +894,4 @@ window.addEventListener('focus', () => {
     scheduleCountRefresh(0);
 });
 // Re-colour dates when the day rolls over (relative buckets change).
-setInterval(() => { for (const area of dateHits.keys()) colourDates(area); }, 600000);
+setInterval(() => { for (const area of tokenHits.keys()) colourTokens(area); }, 600000);

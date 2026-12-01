@@ -17,11 +17,21 @@
  *
  * ARCHITECTURE NOTES FOR MAINTAINERS
  *   - Runs as a render-note widget; `api` is Trilium's FrontendScriptApi.
- *   - Two JSON child notes are auto-created under this note on first load:
- *       #plannerdata    UI state — day assignments, _order, _progress,
- *                       _filters, _viewMode, _backlogWidth.
- *       #plannerConfig  scan scope — { mode: 'include'|'exclude', subtrees }.
- *     They are JSON code notes so the rich-text editor can't mangle them.
+ *   - TEXT IS THE ONLY SOURCE OF TRUTH. There is no planner state note: a
+ *     task's day, priority and progress are tokens in its own line —
+ *       TODO reply to Alex @2026-12-04 !1 [40%] #work ~1w
+ *     Moving a card, setting priority/progress or completing a recurring task
+ *     rewrites those tokens (rewriteTaskTokens). Whole-note tasks (#todo /
+ *     #email labels) keep the same tokens in the label value
+ *     (#todo=2026-12-04 !1 1w).
+ *   - Card order within a column is a sort, not stored: priority (!1 first,
+ *     none last), then kind, then note, then text.
+ *   - Settings live on this planner's code note (api.startNote, marked
+ *     #taskPlanner): theme/#wp_* labels, #plannerScopeMode and ~plannerScope
+ *     relations. Per-device UI prefs (view mode, filters, Backlog width) live in
+ *     localStorage.
+ *   - Legacy #plannerdata / #plannerConfig notes (older versions) are detected
+ *     on load; a banner offers a previewed one-time migration into the text.
  *   - All DB access goes through runOnBackend; those callbacks are serialised
  *     and run on the backend, so each must be SELF-CONTAINED (no closure over
  *     module-scope helpers). This is why some scan logic is intentionally
@@ -31,11 +41,10 @@
  *     CKEditor keeps the strikethrough in both read and edit mode). The colour
  *     (THEME_DEFAULTS.colorDoneText) is written into note content and so must
  *     stay a literal, never a CSS variable.
- *   - Task ids are derived from note + kind + slug and are used as #plannerdata
- *     keys, so they must stay stable across edits (see flattenGroups).
+ *   - Task ids (note + kind + slug) are only React keys now; nothing is stored
+ *     under them, so editing a line can't orphan anything.
  *   - Theme follows the active Trilium theme via CSS variables; every neutral
- *     token can be overridden per-install by a #wp_* label on #plannerdata
- *     (see THEME_DEFAULTS / loadPlannerData). Accent colours are fixed literals.
+ *     token can be overridden by a #wp_* label on the planner note.
  */
 
 import { useEffect, useRef, useState, useCallback, useMemo, Fragment } from "trilium:preact";
@@ -96,7 +105,7 @@ function safeHexColor(value, fallback) {
     return /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s) ? s : fallback;
 }
 
-/* Per-kind color overrides from #wp_* labels on #plannerdata (see header).
+/* Per-kind color overrides from #wp_* labels on the planner note (see header).
    Kind colors only ever reach Preact style objects, but validate anyway. */
 function getKindColor(kind, overrides) {
     const fallback = KINDS[kind]?.color || '#666';
@@ -106,7 +115,7 @@ function getKindColor(kind, overrides) {
 
 /* Neutral tokens default to Trilium's theme CSS variables (with a light-value
    fallback) and can be overridden per-install via #wp_* labels — see
-   themeLabelMap in loadPlannerData. Accent tokens are fixed literals. */
+   themeLabelMap in loadPlannerSettings. Accent tokens are fixed literals. */
 const THEME_DEFAULTS = {
     bgRoot: 'var(--main-background-color, #fff)',           // root, header, buttons, inputs, dialogs
     bgPanel: 'var(--accented-background-color, #fafafa)',    // columns / panels
@@ -146,7 +155,7 @@ const BACKLOG_WIDTH_DEFAULT = 260;
 const BACKLOG_WIDTH_MIN = 150;
 const BACKLOG_WIDTH_MAX = 600;
 
-/* Scan archived notes by default; override with #wp_scan_archived on #plannerdata. */
+/* Scan archived notes by default; override with #wp_scan_archived on the planner note. */
 const SCAN_ARCHIVED_DEFAULT = true;
 
 const WEEKDAY_ALIASES = {
@@ -250,35 +259,97 @@ function recurCadenceLabel(interval) {
         : `Repeats every ${interval.n} ${word}s`;
 }
 
+/* Priority token `!1` (highest) … `!3`. Returns 1|2|3 or null. */
+function parsePriority(rawText) {
+    const m = String(rawText || '').match(/(^|\s)!([1-3])(?=\s|$)/);
+    return m ? parseInt(m[2], 10) : null;
+}
+
+/* Progress token `[40%]`. Returns 0..100 (0 = none). */
+function parseProgress(rawText) {
+    const m = String(rawText || '').match(/(^|\s)\[(\d{1,3})%\](?=\s|$)/);
+    return m ? Math.max(0, Math.min(100, parseInt(m[2], 10))) : 0;
+}
+
+/* Replace relative @today/@tomorrow/@mon… tokens with fixed ISO dates, so a
+   line written today still means the same day next week. */
+function resolveRelativeDates(text) {
+    return String(text).replace(
+        /(^|\s)@(today|tomorrow|mon|tue|wed|thu|fri|sat|sun)(?=\s|$)/gi,
+        (all, pre, tok) => {
+            const iso = tokenToIsoDate(tok.toLowerCase(), todayBase());
+            return iso ? `${pre}@${iso}` : all;
+        });
+}
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/* Hover text for a token (cards here; the in-note highlighter has the same). */
+function describeToken(token) {
+    const t = String(token || '');
+    let m;
+    if ((m = t.match(/^@(\S+)$/))) {
+        const iso = tokenToIsoDate(m[1].toLowerCase(), todayBase());
+        if (!iso) return null;
+        const d = isoToLocalDate(iso);
+        const diff = Math.round((d.getTime() - todayBase().getTime()) / 86400000);
+        const when = diff === 0 ? 'today' : diff === 1 ? 'tomorrow' : diff === -1 ? 'yesterday'
+            : diff > 0 ? `in ${diff} days` : `overdue by ${-diff} days`;
+        return `Due ${DAYS_SHORT[d.getDay()]} ${d.getDate()} ${MONTHS_SHORT[d.getMonth()]} · ${when}`;
+    }
+    if ((m = t.match(/^~(\d+)([dw])$/))) return recurCadenceLabel({ n: parseInt(m[1], 10), unit: m[2] });
+    if ((m = t.match(/^!([1-3])$/))) return `Priority ${m[1]}${m[1] === '1' ? ' (highest)' : m[1] === '3' ? ' (lowest)' : ''}`;
+    if ((m = t.match(/^\[(\d{1,3})%\]$/))) return `${m[1]}% complete`;
+    if ((m = t.match(/^#(.+)$/))) return `Tag: ${m[1]}`;
+    return null;
+}
+
+/* Sort order inside a column: priority (!1 first, none last), then kind,
+   then source note, then text. Replaces the old stored per-column order. */
+const KIND_SORT = ['EMAIL', 'TODO', 'CHECK', 'DEFER', 'IDEA', 'TOREAD'];
+function sortTasks(tasks) {
+    const kindRank = k => { const i = KIND_SORT.indexOf(k); return i === -1 ? 99 : i; };
+    return tasks.slice().sort((a, b) =>
+        (a.priority || 4) - (b.priority || 4)
+        || kindRank(a.kind) - kindRank(b.kind)
+        || String(a.noteTitle || '').localeCompare(String(b.noteTitle || ''))
+        || String(a.text).localeCompare(String(b.text)));
+}
+
 /* ── BACKEND HELPERS ───────────────────────────────────────────── */
 
-async function loadPlannerData() {
-    return await runOnBackend((defaultScanArchived) => {
-        const note = api.getNoteWithLabel('plannerdata');
-        if (!note) {
-            return {
-                data: {},
-                labelWidth: null,
-                colorOverrides: {},
-                themeOverrides: {},
-                scanArchived: defaultScanArchived,
-            };
-        }
+/* Planner settings, read from this planner's code note (api.startNote):
+   #wp_* theme/kind-colour labels, #wp_backlog_width, #wp_scan_archived,
+   #plannerScopeMode=include|exclude and ~plannerScope relations (subtrees).
+   Also marks the note #taskPlanner (the in-note highlighter finds the scope
+   through it) and reports any legacy #plannerdata / #plannerConfig notes. */
+const DEFAULT_PLANNER_CONFIG = { mode: 'exclude', subtrees: [] };
 
+async function loadPlannerSettings(plannerNoteId) {
+    return await runAsyncOnBackendWithManualTransactionHandling(async (pid, defaultScanArchived) => {
+        const note = pid ? api.getNote(pid) : null;
+        if (note && !note.hasLabel('taskPlanner')) {
+            await note.setLabel('taskPlanner', '');
+        }
+        const legacyState = api.getNoteWithLabel('plannerdata');
+        const legacyConfig = api.getNoteWithLabel('plannerConfig');
+        // During the transition, settings still on the legacy state note count.
+        const sources = [note, legacyState].filter(Boolean);
         const labelStr = (name) => {
-            const v = note.getLabelValue(name);
-            return (v != null && String(v).trim()) ? String(v).trim() : null;
+            for (const n of sources) {
+                const v = n.getLabelValue(name);
+                if (v != null && String(v).trim()) return String(v).trim();
+            }
+            return null;
         };
 
-        // #wp_backlog_width → number of pixels
         let labelWidth = null;
         const widthLabel = labelStr('wp_backlog_width');
         if (widthLabel) {
             const n = parseInt(widthLabel, 10);
             if (!isNaN(n) && n > 0) labelWidth = n;
         }
-
-        // #wp_scan_archived → explicit override of SCAN_ARCHIVED_DEFAULT.
         let scanArchived = defaultScanArchived;
         const scanLabel = labelStr('wp_scan_archived');
         if (scanLabel != null) {
@@ -286,35 +357,17 @@ async function loadPlannerData() {
             if (/^(false|no|0|off)$/.test(v)) scanArchived = false;
             else if (/^(true|yes|1|on)$/.test(v)) scanArchived = true;
         }
-
-        // Per-kind color overrides:
-        const kindLabelMap = {
-            TODO:   'wp_todo',
-            IDEA:   'wp_idea',
-            CHECK:  'wp_check',
-            TOREAD: 'wp_toread',
-            DEFER:  'wp_defer',
-            EMAIL:  'wp_email',
-        };
+        const kindLabelMap = { TODO: 'wp_todo', IDEA: 'wp_idea', CHECK: 'wp_check', TOREAD: 'wp_toread', DEFER: 'wp_defer', EMAIL: 'wp_email' };
         const colorOverrides = {};
         for (const kind in kindLabelMap) {
             const val = labelStr(kindLabelMap[kind]);
             if (val) colorOverrides[kind] = val;
         }
-
-        // Theme overrides — any CSS color string per #wp_* label (see header).
         const themeLabelMap = {
-            bgRoot: 'wp_bg_root',
-            bgPanel: 'wp_bg_panel',
-            bgTask: 'wp_bg_task',
-            bgHover: 'wp_bg_hover',
-            text: 'wp_color_text',
-            textMuted: 'wp_color_muted',
-            border: 'wp_border',
-            colorDoneText: 'wp_color_done_text',
-            colorDoneBtn: 'wp_color_done_btn',
-            colorCancelBtn: 'wp_color_cancel_btn',
-            colorDateTag: 'wp_color_date_tag',
+            bgRoot: 'wp_bg_root', bgPanel: 'wp_bg_panel', bgTask: 'wp_bg_task', bgHover: 'wp_bg_hover',
+            text: 'wp_color_text', textMuted: 'wp_color_muted', border: 'wp_border',
+            colorDoneText: 'wp_color_done_text', colorDoneBtn: 'wp_color_done_btn',
+            colorCancelBtn: 'wp_color_cancel_btn', colorDateTag: 'wp_color_date_tag',
             colorProgress: 'wp_color_progress',
         };
         const themeOverrides = {};
@@ -323,122 +376,110 @@ async function loadPlannerData() {
             if (val) themeOverrides[key] = val;
         }
 
-        // Note content holds the JSON planner state.
-        let data = {};
-        try {
-            const raw = note.getContent();
-            if (raw) data = JSON.parse(raw);
-        } catch (_) { /* corrupt JSON → start fresh */ }
-
-        return { data, labelWidth, colorOverrides, themeOverrides, scanArchived };
-    }, [SCAN_ARCHIVED_DEFAULT]);
-}
-
-async function savePlannerData(plannerData) {
-    const data = JSON.stringify(plannerData, null, 2);
-    await runAsyncOnBackendWithManualTransactionHandling(async (jsonData) => {
-        const note = api.getNoteWithLabel('plannerdata');
-        if (!note) throw new Error('#plannerdata note not found');
-        note.setContent(jsonData);
-        await note.save();
-    }, [data]);
-}
-
-/* Ensure the #plannerdata state note exists. If missing, create it as a
-   JSON code note (type:'code', mime:'application/json') under parentNoteId,
-   seeded with '{}'. Returns { created, noteId }. Idempotent. */
-async function ensurePlannerNote(parentNoteId) {
-    return await runAsyncOnBackendWithManualTransactionHandling(
-        async (parentId) => {
-            let note = api.getNoteWithLabel('plannerdata');
-            if (note) return { created: false, noteId: note.noteId };
-
-            const created = await api.createNewNote({
-                parentNoteId: parentId,
-                title: 'Planner — State',
-                type: 'code',
-                mime: 'application/json',
-                content: '{}',
-            });
-            note = created.note;
-            await note.setLabel('plannerdata', '');
-            await note.setLabel('hidePromotedAttributes', '');
-            await note.setLabel('iconClass', 'bx bx-calendar');
-            return { created: true, noteId: note.noteId };
-        },
-        [parentNoteId]
-    );
-}
-
-/* ── CONFIG NOTE — scan scope only (#plannerConfig), JSON body: ────────
-   { mode: 'exclude'|'include', subtrees: [{noteId, title}, ...] }
-   UI preferences (view mode, filters, …) live in #plannerdata, not here. */
-
-const PLANNER_CONFIG_LABEL = 'plannerConfig';
-const DEFAULT_PLANNER_CONFIG = { mode: 'exclude', subtrees: [] };
-
-/* Load scope config. Returns { config, configNoteId }; noteId is null when
-   the note doesn't exist yet (the ensure call creates it on first mount). */
-async function loadPlannerConfig() {
-    return await runOnBackend((label, defaults) => {
-        const note = api.getNoteWithLabel(label);
-        if (!note) return { config: defaults, configNoteId: null };
-        let cfg = defaults;
-        try {
-            const raw = note.getContent();
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                cfg = {
-                    mode: (parsed.mode === 'include' ? 'include' : 'exclude'),
+        // Scope: labels/relations on the planner note; legacy JSON as fallback.
+        let config = { mode: 'exclude', subtrees: [] };
+        const relTargets = note ? note.getRelations('plannerScope').map(r => r.value).filter(Boolean) : [];
+        const modeLabel = note ? note.getLabelValue('plannerScopeMode') : null;
+        if (modeLabel || relTargets.length) {
+            config = {
+                mode: modeLabel === 'include' ? 'include' : 'exclude',
+                subtrees: relTargets.map(id => {
+                    const t = api.getNote(id);
+                    return { noteId: id, title: t ? t.title : id };
+                }),
+            };
+        } else if (legacyConfig) {
+            try {
+                const parsed = JSON.parse(legacyConfig.getContent() || '{}');
+                config = {
+                    mode: parsed.mode === 'include' ? 'include' : 'exclude',
                     subtrees: Array.isArray(parsed.subtrees) ? parsed.subtrees : [],
                 };
+            } catch (_) { /* defaults */ }
+        }
+
+        return {
+            labelWidth, colorOverrides, themeOverrides, scanArchived, config,
+            legacyStateNoteId: legacyState ? legacyState.noteId : null,
+            legacyConfigNoteId: legacyConfig ? legacyConfig.noteId : null,
+        };
+    }, [plannerNoteId, SCAN_ARCHIVED_DEFAULT]);
+}
+
+/* Save the scan scope onto the planner note: #plannerScopeMode label plus one
+   ~plannerScope relation per subtree (old relations replaced). */
+async function savePlannerScope(plannerNoteId, config) {
+    const mode = config.mode === 'include' ? 'include' : 'exclude';
+    const ids = (config.subtrees || []).map(s => s.noteId).filter(Boolean);
+    return await runAsyncOnBackendWithManualTransactionHandling(async (pid, m, targetIds) => {
+        const note = api.getNote(pid);
+        if (!note) throw new Error('planner note not found');
+        await note.setLabel('plannerScopeMode', m);
+        for (const rel of note.getRelations('plannerScope')) {
+            if (!targetIds.includes(rel.value)) await note.removeRelation('plannerScope', rel.value);
+        }
+        const existing = new Set(note.getRelations('plannerScope').map(r => r.value));
+        for (const id of targetIds) {
+            if (!existing.has(id) && api.getNote(id)) await note.addRelation('plannerScope', id);
+        }
+    }, [plannerNoteId, mode, ids]);
+}
+
+/* Per-device UI preferences (view mode, filters, Backlog width). */
+const PREFS_KEY = 'trilium-task-planner:prefs';
+function loadPrefs() {
+    try { return JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') || {}; }
+    catch (_) { return {}; }
+}
+function savePrefs(patch) {
+    try {
+        const next = { ...loadPrefs(), ...patch };
+        window.localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+    } catch (_) { /* storage unavailable: prefs just don't persist */ }
+}
+
+/* Legacy state (#plannerdata JSON + #plannerConfig JSON), for migration. */
+async function loadLegacyState(stateNoteId) {
+    return await runOnBackend((id) => {
+        const n = id ? api.getNote(id) : null;
+        if (!n) return null;
+        try { return JSON.parse(n.getContent() || '{}'); } catch (_) { return {}; }
+    }, [stateNoteId]);
+}
+
+/* Finish a migration: copy #wp_* labels from the legacy state note to the
+   planner note, then retire the legacy notes (renamed, #archived, labels
+   renamed so nothing finds them any more). Nothing is deleted. */
+async function retireLegacyNotes(plannerNoteId, stateNoteId, configNoteId, config) {
+    return await runAsyncOnBackendWithManualTransactionHandling(async (pid, sid, cid, m, targetIds) => {
+        const planner = api.getNote(pid);
+        const state = sid ? api.getNote(sid) : null;
+        const cfg = cid ? api.getNote(cid) : null;
+        if (planner && state) {
+            for (const attr of state.getLabels()) {
+                if (/^wp_/.test(attr.name) && !planner.hasLabel(attr.name)) {
+                    await planner.setLabel(attr.name, attr.value);
+                }
             }
-        } catch (_) { /* corrupt JSON → defaults */ }
-        return { config: cfg, configNoteId: note.noteId };
-    }, [PLANNER_CONFIG_LABEL, DEFAULT_PLANNER_CONFIG]);
-}
-
-/* Save scope config. The note is guaranteed to exist by the time we get
-   here — ensurePlannerConfig runs on mount, and this save effect is gated
-   on configLoaded. Throws if somehow called before that. */
-async function savePlannerConfig(config) {
-    const json = JSON.stringify(config, null, 2);
-    return await runAsyncOnBackendWithManualTransactionHandling(
-        async (jsonStr, label) => {
-            const note = api.getNoteWithLabel(label);
-            if (!note) throw new Error('#plannerConfig note not found');
-            note.setContent(jsonStr);
-            await note.save();
-            return note.noteId;
-        },
-        [json, PLANNER_CONFIG_LABEL]
-    );
-}
-
-/* Ensure the #plannerConfig note exists, mirroring ensurePlannerNote.
-   Created as a JSON code note under parentNoteId on first run, seeded with
-   the defaults. Idempotent. */
-async function ensurePlannerConfig(parentNoteId) {
-    return await runAsyncOnBackendWithManualTransactionHandling(
-        async (parentId, label, defaultsJson) => {
-            let note = api.getNoteWithLabel(label);
-            if (note) return { created: false, noteId: note.noteId };
-
-            const created = await api.createNewNote({
-                parentNoteId: parentId,
-                title: 'Planner — Config',
-                type: 'code',
-                mime: 'application/json',
-                content: defaultsJson,
-            });
-            note = created.note;
-            await note.setLabel(label, '');
-            await note.setLabel('hidePromotedAttributes', '');
-            await note.setLabel('iconClass', 'bx bx-cog');
-            return { created: true, noteId: note.noteId };
-        },
-        [parentNoteId, PLANNER_CONFIG_LABEL, JSON.stringify(DEFAULT_PLANNER_CONFIG, null, 2)]
-    );
+        }
+        if (planner) {
+            await planner.setLabel('plannerScopeMode', m);
+            const existing = new Set(planner.getRelations('plannerScope').map(r => r.value));
+            for (const id of targetIds) {
+                if (!existing.has(id) && api.getNote(id)) await planner.addRelation('plannerScope', id);
+            }
+        }
+        for (const [n, label] of [[state, 'plannerdata'], [cfg, 'plannerConfig']]) {
+            if (!n) continue;
+            await n.removeLabel(label);
+            await n.setLabel(label + 'Retired', '');
+            await n.setLabel('archived', '');
+            if (!/\(retired\)/.test(n.title)) n.title = `${n.title} (retired)`;
+            await n.save();
+        }
+    }, [plannerNoteId, stateNoteId, configNoteId,
+        config.mode === 'include' ? 'include' : 'exclude',
+        (config.subtrees || []).map(x => x.noteId).filter(Boolean)]);
 }
 
 /* Parse Trilium tree drag payload from dataTransfer.
@@ -538,7 +579,7 @@ async function fetchAllTasks({
             return tasks;
         }
 
-        /* Apply user scope config: include/exclude subtrees from #plannerConfig.
+        /* Apply user scope config: include/exclude subtrees (planner note ~plannerScope).
            Empty subtree list → no scope filter (full-tree scan).
            Include mode with empty subtree list is special-cased upstream
            (the scan is skipped entirely), so here we only need to handle the
@@ -563,7 +604,7 @@ async function fetchAllTasks({
            content-prefilter via SQL GLOB: synced blob rows on server builds
            aren't visible to GLOB, whereas getContent() decodes everywhere.
            Cost is loading every in-scope note — subsecond even on large bases;
-           #plannerConfig scoping is how users keep big bases fast. */
+           Scoping (⚙) is how users keep big bases fast. */
         const rows = api.sql.getRows(
             "SELECT noteId, title FROM notes n " +
             "WHERE isDeleted = 0 AND isProtected = 0 AND type = 'text' " +
@@ -657,7 +698,7 @@ async function fetchAttributeTasks({
          - skip value='done' / 'cancelled'  (closed attribute tasks)
          - skip archived      (unless scanArchived)
          - skip infrastructure notes (this JSX note, state, config)
-         - apply include/exclude scope from #plannerConfig
+         - apply include/exclude scope (⚙)
        De-duplicate by noteId so a note tagged with both #todo and #email
        appears only once (first matching label wins). */
     const rows = await runOnBackend((
@@ -732,16 +773,24 @@ async function fetchAttributeTasks({
     /* Parse a recurrence interval from the label value (#todo=1w, #email=3d).
        The value is just the bare interval token without the ~ prefix used by
        inline tasks, so we normalise it by prepending ~ before parsing. */
-    const parseAttrInterval = (value) => {
-        if (!value || value === 'done' || value === 'cancelled') return null;
-        return parseInterval(`~${value}`);
+    const parseAttrValue = (value) => {
+        const out = { interval: null, isoDate: null, priority: null, progress: 0 };
+        if (!value || value === 'done' || value === 'cancelled') return out;
+        for (const tok of String(value).trim().split(/\s+/)) {
+            if (/^~?\d+[dw]$/.test(tok)) out.interval = parseInterval(tok.startsWith('~') ? tok : `~${tok}`);
+            else if (/^@?\d{4}-\d{2}-\d{2}$/.test(tok)) out.isoDate = tok.replace(/^@/, '');
+            else if (/^![1-3]$/.test(tok)) out.priority = parseInt(tok.slice(1), 10);
+            else if (/^\[\d{1,3}%\]$/.test(tok)) out.progress = parseProgress(tok);
+        }
+        return out;
     };
 
     return rows.map(r => {
         const kind     = labelToKind(r.attrLabel);
         const text     = r.title;
         const meta     = parseTaskMeta(text);
-        const interval = parseAttrInterval(r.attrValue);
+        const val      = parseAttrValue(r.attrValue);
+        const interval = val.interval;
         // Strip the interval value from the id slug so changing the cadence
         // (e.g. #todo=1w → #todo=2w) doesn't re-key the task and orphan its schedule.
         const idText = text
@@ -755,8 +804,11 @@ async function fetchAttributeTasks({
             kind,
             text,
             tags:          meta.tags,
-            isoDate:       meta.isoDate,
+            isoDate:       val.isoDate || meta.isoDate,   // label value wins over title
             interval,
+            priority:      val.priority,
+            progress:      val.progress,
+            attrValue:     r.attrValue,
             indexForKind:  0,          // not used for attribute tasks
             noteId:        r.noteId,
             noteTitle:     r.title,
@@ -766,22 +818,6 @@ async function fetchAttributeTasks({
     });
 }
 
-/* For state compaction: the set of note ids we could fully read (non-deleted,
-   non-protected text notes) and the set of all note ids that still exist.
-   Together with a full task scan, these let us prune only TRUE orphans —
-   never tasks in protected/unreadable notes whose absence we can't confirm. */
-async function fetchNoteIdSets() {
-    return await runOnBackend(() => {
-        const readable = api.sql
-            .getRows("SELECT noteId FROM notes WHERE isDeleted = 0 AND isProtected = 0 AND type = 'text'")
-            .map(r => r.noteId);
-        const existing = api.sql
-            .getRows("SELECT noteId FROM notes WHERE isDeleted = 0")
-            .map(r => r.noteId);
-        return { readableNoteIds: readable, existingNoteIds: existing };
-    }, []);
-}
-
 /* Flatten {noteId, title, tasks:[...]} groups */
 function flattenGroups(groups) {
     const all = [];
@@ -789,11 +825,8 @@ function flattenGroups(groups) {
         for (const t of g.tasks) {
             const meta = parseTaskMeta(t.text);
             const interval = parseInterval(t.text);   // null = ordinary one-off
-            // id is the #plannerdata key, so it must stay stable across edits.
-            // The interval token is stripped from the slug so changing a cadence
-            // (~2d→~1w) doesn't re-key the task and orphan its date/_order/_progress.
-            // @date is left in for backward compat (stripping it would re-key
-            // existing scheduled one-offs).
+            // id is only a React key and the migration's lookup key for legacy
+            // #plannerdata entries (same formula as before, so old keys match).
             const idText = t.text
                 .replace(/(^|\s)~\d+[dw](?=\s|$)/g, ' ')
                 .trim()
@@ -807,6 +840,8 @@ function flattenGroups(groups) {
                 tags: meta.tags,
                 isoDate: meta.isoDate,
                 interval,                              // { token, n, unit } | null
+                priority: parsePriority(t.text),       // 1|2|3|null
+                progress: parseProgress(t.text),       // 0..100
                 indexForKind: t.indexForKind,
                 noteId: g.noteId,
                 noteTitle: g.title,
@@ -905,15 +940,16 @@ async function markTaskDone(task, doneTextColor, expectedText, mode = 'done') {
     }, [task.noteId, task.kind, task.indexForKind, doneTextColor, expectedText, mode, stampIso]);
 }
 
-/* Rewrite a task's @date in its source line (drag / move menu / dismiss).
-   targetIso 'YYYY-MM-DD' → replace the line's @date token (@today, @mon,
-   @2026-05-01 …) with @targetIso, or append one if the line has none.
-   targetIso null → remove the token (task goes back to Backlog).
-   Uses the same index + text verified targeting as markTaskDone.
-   Returns { ok, matched, changed, text } — text is the new cleaned task text,
-   used by the caller to re-key #plannerdata (ids embed the first 48 chars). */
-async function rewriteTaskDate(task, targetIso, expectedText) {
-    return await runAsyncOnBackendWithManualTransactionHandling(async (noteId, kind, indexForKind, wantText, iso) => {
+/* Rewrite a task's scheduling tokens in its source line. `changes` may hold
+     date:     'YYYY-MM-DD' (replace or append @date) | null (remove it)
+     priority: 1|2|3 (replace or append !n)              | null (remove it)
+     progress: 1..100 (replace or append [n%])           | 0/null (remove it)
+   Keys that are absent are left alone. A relative @today/@mon token counts as
+   the line's date token. Uses the same index + text verified targeting as
+   markTaskDone and never guesses: if the line can't be found it returns
+   { ok:false, matched:false } and the caller rescans. */
+async function rewriteTaskTokens(task, changes, expectedText) {
+    return await runAsyncOnBackendWithManualTransactionHandling(async (noteId, kind, indexForKind, wantText, ch) => {
         const note = api.getNote(noteId);
         if (!note) return { ok: false, matched: false };
         const content = note.getContent();
@@ -949,23 +985,35 @@ async function rewriteTaskDate(task, targetIso, expectedText) {
             target = matches.find(x => x.kindIndex === indexForKind && x.cleaned === wanted)
                   || matches.find(x => x.cleaned === wanted);
         }
-        if (!target) return { ok: false, matched: false };   // never guess for a date rewrite
+        if (!target) return { ok: false, matched: false };
 
-        // Date token in the body's text (not inside tag attributes: must follow
-        // start / whitespace / &nbsp; / a tag end, and end at whitespace or a tag).
-        const tokRe = /(^|\s|>|&nbsp;)@(today|tomorrow|mon|tue|wed|thu|fri|sat|sun|\d{4}-\d{2}-\d{2})(?=\s|<|&nbsp;|$)/i;
-        let body = target.body;
-        const tm = body.match(tokRe);
-        if (iso) {
-            if (tm) {
-                body = body.slice(0, tm.index) + tm[1] + '@' + iso + body.slice(tm.index + tm[0].length);
-            } else {
+        // A token sits in the body's text, never inside a tag attribute: it
+        // must follow start / whitespace / &nbsp; / a tag end, and end at
+        // whitespace, a tag or the end.
+        const B = '(^|\\s|>|&nbsp;)';
+        const E = '(?=\\s|<|&nbsp;|$)';
+        const setToken = (body, tokenRe, value) => {
+            const tm = body.match(tokenRe);
+            if (value) {
+                if (tm) return body.slice(0, tm.index) + tm[1] + value + body.slice(tm.index + tm[0].length);
                 const trail = body.match(/(?:\s|&nbsp;)*$/)[0];
-                body = body.slice(0, body.length - trail.length) + ' @' + iso + trail;
+                return body.slice(0, body.length - trail.length) + ' ' + value + trail;
             }
-        } else if (tm) {
+            if (!tm) return body;
             const keep = tm[1] === '>' ? '>' : '';
-            body = body.slice(0, tm.index) + keep + body.slice(tm.index + tm[0].length);
+            return body.slice(0, tm.index) + keep + body.slice(tm.index + tm[0].length);
+        };
+
+        let body = target.body;
+        if ('date' in ch) {
+            body = setToken(body, new RegExp(B + '@(?:today|tomorrow|mon|tue|wed|thu|fri|sat|sun|\\d{4}-\\d{2}-\\d{2})' + E, 'i'),
+                ch.date ? '@' + ch.date : null);
+        }
+        if ('priority' in ch) {
+            body = setToken(body, new RegExp(B + '![1-3]' + E), ch.priority ? '!' + ch.priority : null);
+        }
+        if ('progress' in ch) {
+            body = setToken(body, new RegExp(B + '\\[\\d{1,3}%\\]' + E), ch.progress ? '[' + ch.progress + '%]' : null);
         }
         if (body === target.body) return { ok: true, matched: true, changed: false, text: target.cleaned };
 
@@ -973,34 +1021,28 @@ async function rewriteTaskDate(task, targetIso, expectedText) {
         note.setContent(content.slice(0, target.start) + rewritten + content.slice(target.start + target.full.length));
         await note.save();
         return { ok: true, matched: true, changed: true, text: cleanText(body) };
-    }, [task.noteId, task.kind, task.indexForKind, expectedText, targetIso]);
+    }, [task.noteId, task.kind, task.indexForKind, expectedText, changes]);
 }
 
-/* Task id for a given note/kind/text — must match flattenGroups exactly. */
-function taskIdFor(noteId, kind, text) {
-    const idText = text
-        .replace(/(^|\s)~\d+[dw](?=\s|$)/g, ' ')
-        .trim()
-        .replace(/\s+/g, '_')
-        .slice(0, 48);
-    return `${noteId}::${kind}::${idText}`;
-}
-
-/* Move a task's #plannerdata entry (date, column order, progress) to a new id. */
-function rekeyPlannerData(prev, oldId, newId) {
-    if (oldId === newId) return prev;
-    const next = { ...prev };
-    if (oldId in next) { next[newId] = next[oldId]; delete next[oldId]; }
-    if (next._order) {
-        const order = {};
-        for (const k in next._order) order[k] = next._order[k].map(x => (x === oldId ? newId : x));
-        next._order = order;
-    }
-    if (next._progress && oldId in next._progress) {
-        next._progress = { ...next._progress, [newId]: next._progress[oldId] };
-        delete next._progress[oldId];
-    }
-    return next;
+/* Same token changes for a whole-note task: the tokens live in the label
+   value, e.g. #todo=2026-12-04 !1 [40%] 1w. */
+async function rewriteAttrTokens(task, changes) {
+    return await runAsyncOnBackendWithManualTransactionHandling(async (noteId, label, ch) => {
+        const note = api.getNote(noteId);
+        if (!note) return { ok: false };
+        const toks = String(note.getLabelValue(label) || '').trim().split(/\s+/).filter(Boolean);
+        const keep = toks.filter(t => {
+            if ('date' in ch && /^@?\d{4}-\d{2}-\d{2}$/.test(t)) return false;
+            if ('priority' in ch && /^![1-3]$/.test(t)) return false;
+            if ('progress' in ch && /^\[\d{1,3}%\]$/.test(t)) return false;
+            return true;
+        });
+        if (ch.date) keep.unshift(ch.date);
+        if (ch.priority) keep.push('!' + ch.priority);
+        if (ch.progress) keep.push('[' + ch.progress + '%]');
+        await note.setLabel(label, keep.join(' '));
+        return { ok: true };
+    }, [task.noteId, task.attrLabel, changes]);
 }
 
 /* Mark an attribute task done by setting its label value to 'done'
@@ -1040,7 +1082,7 @@ async function appendTodoToToday(text) {
     const m = text.match(prefixRe);
     const kind = m ? m[1] : 'TODO';
     const body = m ? m[2] : text;
-    const lineText = escapeHtml(`${kind} ${body}`);
+    const lineText = escapeHtml(`${kind} ${resolveRelativeDates(body)}`);
 
     return await runAsyncOnBackendWithManualTransactionHandling(async (line) => {
         const note = api.getTodayNote();
@@ -1192,122 +1234,22 @@ function applyFilters(tasks, filters) {
     });
 }
 
-/* Backlog = unscheduled tasks, plus past-due ones (scheduled before today),
-   which are tagged isOverdue so they show a marker and stay reachable from any
-   week for rescheduling. State is not mutated; the original date is preserved. */
-function getBacklog(allTasks, plannerData, todayIso) {
-    const result = [];
-    for (const t of allTasks) {
-        const scheduled = plannerData[t.id];
-        if (!scheduled) {
-            result.push(t);
-        } else if (todayIso && scheduled < todayIso) {
-            // ISO date strings sort lexicographically == chronologically.
-            result.push({ ...t, isOverdue: true, overdueDate: scheduled });
-        }
+/* Backlog = unscheduled tasks (sorted), then past-due ones (scheduled before
+   today) tagged isOverdue so they show a marker and stay reachable from any
+   week. Overdue come first, oldest first. */
+function getBacklog(tasks, todayIso) {
+    const unplanned = [];
+    const overdue = [];
+    for (const t of tasks) {
+        if (!t.isoDate) unplanned.push(t);
+        else if (todayIso && t.isoDate < todayIso) overdue.push({ ...t, isOverdue: true, overdueDate: t.isoDate });
     }
-    return result;
+    const byDate = sortTasks(overdue).sort((a, b) => a.isoDate.localeCompare(b.isoDate));  // stable
+    return [...byDate, ...sortTasks(unplanned)];
 }
 
-/* Stable sort by an explicit id order; ids absent from `order` keep their
-   original relative position at the end. O(n) index build, no indexOf scan.
-   Sorts a copy so the caller's array is never mutated. */
-function sortByOrder(tasks, order) {
-    const pos = new Map(order.map((id, i) => [id, i]));
-    return tasks.slice().sort((a, b) => {
-        const ai = pos.has(a.id) ? pos.get(a.id) : Infinity;
-        const bi = pos.has(b.id) ? pos.get(b.id) : Infinity;
-        return ai === bi ? 0 : ai - bi;
-    });
-}
-
-function getOrderedBacklog(allTasks, plannerData, todayIso) {
-    const tasks = getBacklog(allTasks, plannerData, todayIso);
-    return sortByOrder(tasks, ((plannerData._order || {}).backlog) || []);
-}
-
-function getDayTasks(allTasks, plannerData, iso) {
-    const tasks = allTasks.filter(t => plannerData[t.id] === iso);
-    return sortByOrder(tasks, ((plannerData._order || {})[iso]) || []);
-}
-
-function withOrderUpdate(plannerData, col, taskId, insertBeforeId, allTasks, todayIso) {
-    const next = { ...plannerData };
-    if (!next._order) next._order = {};
-    else next._order = { ...next._order };
-
-    const currentIds = col === 'backlog'
-        ? getOrderedBacklog(allTasks, plannerData, todayIso || toLocalIsoDate(todayBase())).map(t => t.id)
-        : getDayTasks(allTasks, plannerData, col).map(t => t.id);
-
-    let order = (next._order[col] || currentIds).slice();
-    order = order.filter(id => id !== taskId);
-    // Ignore a self-targeting insert (card dropped onto itself): after the
-    // filter above the anchor is gone, so we'd append — a needless reorder.
-    const anchor = insertBeforeId === taskId ? null : insertBeforeId;
-    if (anchor) {
-        const idx = order.indexOf(anchor);
-        order.splice(idx !== -1 ? idx : order.length, 0, taskId);
-    } else {
-        order.push(taskId);
-    }
-    next._order[col] = order;
-    // A task lives in one column at a time; scheduling it onto a day must clear
-    // any slot it still held in the backlog order (filter returns a new array,
-    // so prev state is untouched).
-    if (col !== 'backlog' && next._order.backlog) {
-        next._order.backlog = next._order.backlog.filter(id => id !== taskId);
-    }
-    return next;
-}
-
-/* Compact #plannerdata: drop entries for TRUE orphans only. Inputs come from a
-   full, scope-ignoring scan:
-     liveIds         — task ids still present anywhere in readable notes
-     readableNoteIds — notes we could fully read (non-protected text notes)
-     existingNoteIds — every note that still exists
-   An id is an orphan iff its source note was deleted, OR the note is readable
-   and the line is gone. Ids whose note exists but is unreadable (protected or
-   non-text) are KEPT, since protected notes are never scanned and pruning them
-   would lose live schedules. Returns { data, removed } (removed = orphan count). */
-function compactPlannerData(plannerData, { liveIds, readableNoteIds, existingNoteIds }) {
-    const live = liveIds instanceof Set ? liveIds : new Set(liveIds);
-    const readable = readableNoteIds instanceof Set ? readableNoteIds : new Set(readableNoteIds);
-    const existing = existingNoteIds instanceof Set ? existingNoteIds : new Set(existingNoteIds);
-
-    const noteIdOf = (id) => { const i = id.indexOf('::'); return i === -1 ? null : id.slice(0, i); };
-    const isOrphan = (id) => {
-        if (live.has(id)) return false;
-        const n = noteIdOf(id);
-        if (!n) return false;               // malformed key — leave alone
-        if (!existing.has(n)) return true;  // source note deleted
-        if (readable.has(n)) return true;   // note readable, line gone
-        return false;                       // exists but unreadable (protected/non-text) — keep
-    };
-
-    let removed = 0;
-    const next = {};
-    for (const key in plannerData) {
-        if (key.startsWith('_')) { next[key] = plannerData[key]; continue; }
-        if (isOrphan(key)) { removed++; continue; }
-        next[key] = plannerData[key];
-    }
-    if (plannerData._order) {
-        const order = {};
-        for (const date in plannerData._order) {
-            const kept = (plannerData._order[date] || []).filter(id => !isOrphan(id));
-            if (kept.length) order[date] = kept;   // also drops now-empty day arrays
-        }
-        next._order = order;
-    }
-    if (plannerData._progress) {
-        const progress = {};
-        for (const id in plannerData._progress) {
-            if (!isOrphan(id)) progress[id] = plannerData._progress[id];
-        }
-        next._progress = progress;
-    }
-    return { data: next, removed };
+function getDayTasks(tasks, iso) {
+    return sortTasks(tasks.filter(t => t.isoDate === iso));
 }
 
 /* ── CSS — built from the resolved theme ───────────────────────── */
@@ -1451,6 +1393,28 @@ body.pl-resizing * { cursor:col-resize !important; }
 .pl-task-cancel-btn.working { opacity:1; background:${theme.bgHover}; cursor:wait; }
 /* Being closed (✓/✕): keep the slot, fade out, swallow further clicks. */
 .pl-task.closing { opacity:.35; pointer-events:none; transition:opacity .15s; }
+/* Priority badge (!1 … !3) next to the kind chip. */
+.pl-prio { display:inline-block; font-size:10px; font-weight:800; line-height:1;
+           padding:2px 4px; margin-right:4px; border-radius:3px; vertical-align:1px; color:#fff; }
+.pl-prio-1 { background:#e74c3c; }
+.pl-prio-2 { background:#ed7a2a; }
+.pl-prio-3 { background:#7f8c8d; }
+.pl-context-prio { display:flex; gap:4px; padding:2px 8px 6px; }
+.pl-prio-btn { border:1px solid ${theme.border}; border-radius:4px; padding:2px 7px; cursor:pointer;
+               font-size:12px; font-weight:700; color:#fff; opacity:.75; }
+.pl-prio-btn:hover, .pl-prio-btn.active { opacity:1; box-shadow:0 0 0 2px ${theme.text} inset; }
+.pl-prio-btn.none { background:${theme.bgRoot}; color:${theme.text}; font-weight:500; }
+/* One-time migration banner (legacy #plannerdata state). */
+.pl-migrate { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:10px 16px;
+              background:rgba(237,122,42,.12); border-bottom:1px solid rgba(237,122,42,.5); font-size:13px; }
+.pl-migrate-text { flex:1 1 400px; }
+.pl-migrate-actions { display:flex; gap:6px; }
+.pl-migrate-list { flex:1 1 100%; max-height:240px; overflow:auto; font-size:12px;
+                   border:1px solid ${theme.border}; border-radius:4px; background:${theme.bgRoot}; }
+.pl-migrate-row { display:grid; grid-template-columns:150px 1fr 200px; gap:8px; padding:3px 8px;
+                  border-bottom:1px solid ${theme.border}; }
+.pl-migrate-change { font-family:var(--monospace-font-family, monospace); color:#ed7a2a; }
+.pl-migrate-note { color:${theme.textMuted}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* Glow over the task line in the opened note (see flashTaskLine). */
 .pl-line-flash {
     position:fixed; z-index:9999; pointer-events:none; border-radius:6px;
@@ -1707,20 +1671,25 @@ function KindChip({ kind, overrides, recurring, recurTitle }) {
     );
 }
 
-/* Render task text, styling @date / #tag / ~interval tokens as muted spans. */
+/* Render task text, styling @date / #tag / ~interval tokens as muted spans
+   with a hover explanation. !n and [n%] are not shown as text — the card shows
+   them as the priority badge and the progress bar. */
 function renderTaskText(text) {
     const parts = [];
-    // @date, #tag, or ~interval at start-of-text or after whitespace.
-    const re = /(^|\s)(@\S+|#[A-Za-z][\w-]*|~\d+[dw](?=\s|$))/g;
+    const re = /(^|\s)(@\S+|#[A-Za-z][\w-]*|~\d+[dw](?=\s|$)|![1-3](?=\s|$)|\[\d{1,3}%\](?=\s|$))/g;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
         const tokenStart = m.index + m[1].length;
-        if (tokenStart > last) parts.push(text.slice(last, tokenStart));
         const token = m[2];
-        parts.push(
-            <span class="pl-task-date" key={`${tokenStart}-${token}`}>{token}</span>
-        );
+        const hidden = /^![1-3]$|^\[\d{1,3}%\]$/.test(token);
+        if (tokenStart > last) parts.push(text.slice(last, hidden ? m.index : tokenStart));
+        if (!hidden) {
+            parts.push(
+                <span class="pl-task-date" key={`${tokenStart}-${token}`}
+                    title={describeToken(token) || undefined}>{token}</span>
+            );
+        }
         last = tokenStart + token.length;
     }
     if (last < text.length) parts.push(text.slice(last));
@@ -1823,7 +1792,7 @@ document.addEventListener('pointerdown', (e) => {
     if (e.pointerType && e.pointerType !== 'mouse') pointerSettled = true;
 }, true);
 
-function TaskCard({ task, progress, closing, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
+function TaskCard({ task, closing, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
     const [working, setWorking] = useState(false);
     // Two-click cancel: first click arms the ✕ (turns red), a second click
     // within 3s cancels. Avoids a blocking confirm() dialog and accidental hits.
@@ -1891,15 +1860,15 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
         catch (err) { console.error(err); setWorking(false); }
     };
 
-    // Progress click: cycle 0 → 25 → 50 → 75 → 0.
+    // Progress click: cycle 0 → 25 → 50 → 75 → 0 (written as [n%] in the line).
     const handleProgressClick = (e) => {
         e.stopPropagation();
-        const current = progress || 0;
-        const next = current >= 75 ? 0 : current + 25;
+        const current = task.progress || 0;
+        const next = current >= 75 ? 0 : (Math.floor(current / 25) + 1) * 25;
         onSetProgress(task, next);
     };
 
-    const pct = Math.max(0, Math.min(75, progress || 0));
+    const pct = Math.max(0, Math.min(100, task.progress || 0));
 
     return (
         <div
@@ -1938,6 +1907,11 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
                     recurring={!!task.interval}
                     recurTitle={task.interval ? recurCadenceLabel(task.interval) : undefined}
                 />
+                {task.priority && (
+                    <span class={`pl-prio pl-prio-${task.priority}`} title={describeToken(`!${task.priority}`)}>
+                        !{task.priority}
+                    </span>
+                )}
                 {task.isOverdue && (
                     <span class="pl-overdue-badge">
                         <span
@@ -1966,7 +1940,7 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
             }
             <div
                 class="pl-task-progress"
-                title={`Progress: ${pct}% — click to advance`}
+                title={pct ? `${pct}% complete — click to advance` : 'No progress yet — click to set 25%'}
                 onClick={handleProgressClick}
                 onMouseDown={(e) => e.stopPropagation()}
             >
@@ -1978,7 +1952,7 @@ function TaskCard({ task, progress, closing, overrides, draggable, onClick, onCo
 }
 
 function Column({
-    col, tasks, mobile, isResizing, widthStyle, overrides, progressMap, closingIds,
+    col, tasks, mobile, isResizing, widthStyle, overrides, closingIds,
     onCardClick, onCardContextMenu, onCardMarkDone, onCardCancel, onCardSetProgress, onCardDismissOverdue,
     onCardDragStart, onCardDragEnd,
     onDragOver, onDragLeave, onDrop,
@@ -2013,7 +1987,6 @@ function Column({
                         {insertMarkerBeforeId === t.id ? <div class="pl-insert-marker" /> : null}
                         <TaskCard
                             task={t}
-                            progress={progressMap ? progressMap[t.id] : 0}
                             closing={!!(closingIds && closingIds.has(t.id))}
                             overrides={overrides}
                             draggable={!mobile}
@@ -2312,12 +2285,53 @@ function ConfigPanel({ config, onChange }) {
 
 /* ── ROOT COMPONENT ────────────────────────────────────────────── */
 
+/* Build the one-time migration plan from a legacy #plannerdata object:
+   which lines need a date and/or progress token written so the text matches
+   what the old board showed. Entries whose task no longer exists are skipped
+   (counted as orphans). Nothing is written here. */
+const RELATIVE_DATE_RE = /(^|\s)@(today|tomorrow|mon|tue|wed|thu|fri|sat|sun)(?=\s|$)/i;
+function planMigration(legacy, tasks) {
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const changes = new Map();   // task.id -> { task, ch }
+    let orphans = 0;
+    const add = (t, key, value) => {
+        const entry = changes.get(t.id) || { task: t, ch: {} };
+        entry.ch[key] = value;
+        changes.set(t.id, entry);
+    };
+    for (const key in (legacy || {})) {
+        if (key.startsWith('_')) continue;
+        const date = legacy[key];
+        if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+        const t = byId.get(key);
+        if (!t) { orphans++; continue; }
+        if (t.isoDate !== date || RELATIVE_DATE_RE.test(t.text)) add(t, 'date', date);
+    }
+    const prog = (legacy && legacy._progress) || {};
+    for (const id in prog) {
+        const t = byId.get(id);
+        const v = Math.max(0, Math.min(100, parseInt(prog[id], 10) || 0));
+        if (t && v && !t.progress) add(t, 'progress', v);
+    }
+    return { items: [...changes.values()], orphans };
+}
+
+function describeChanges(ch) {
+    const parts = [];
+    if ('date' in ch) parts.push(ch.date ? `@${ch.date}` : 'remove date');
+    if ('priority' in ch) parts.push(ch.priority ? `!${ch.priority}` : 'remove priority');
+    if ('progress' in ch) parts.push(ch.progress ? `[${ch.progress}%]` : 'remove progress');
+    return parts.join(' ');
+}
+
 function PlannerApp() {
+    const plannerNoteId = api.startNote ? api.startNote.noteId : null;
+    const initialPrefs = useMemo(() => loadPrefs(), []);
+
     const [allTasks, setAllTasks] = useState([]);
-    const [plannerData, setPlannerData] = useState({});
-    // Mirror of allTasks for use inside setPlannerData(prev => …) updaters.
-    // withOrderUpdate seeds column order from the task list; reading it from a
-    // ref guarantees the latest tasks rather than a possibly-stale closure.
+    // Optimistic token changes while a write is in flight: task.id -> fields.
+    // Cleared when the write finishes and the note has been re-read.
+    const [pending, setPending] = useState(() => new Map());
     const allTasksRef = useRef([]);
     // Cards being closed (✓/✕): they stay in place, faded and unclickable,
     // until the note write finishes — so the card below can't slide under the
@@ -2330,10 +2344,14 @@ function PlannerApp() {
         writeQueue.current = p.catch(() => {});
         return p;
     }, []);
+    const isValidMode = (m) => [VIEW_MODES.WEEK, VIEW_MODES.WORK, VIEW_MODES.DAY].includes(m);
     const [weekOffset, setWeekOffset] = useState(0);
     const [dayOffset, setDayOffset] = useState(0);
-    const [viewMode, setViewMode] = useState(VIEW_MODES.WEEK);
-    const [backlogWidth, setBacklogWidth] = useState(BACKLOG_WIDTH_DEFAULT);
+    const [viewMode, setViewMode] = useState(isValidMode(initialPrefs.viewMode) ? initialPrefs.viewMode : VIEW_MODES.WEEK);
+    const [backlogWidth, setBacklogWidth] = useState(
+        typeof initialPrefs.backlogWidth === 'number'
+            && initialPrefs.backlogWidth >= BACKLOG_WIDTH_MIN && initialPrefs.backlogWidth <= BACKLOG_WIDTH_MAX
+            ? initialPrefs.backlogWidth : BACKLOG_WIDTH_DEFAULT);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [capturing, setCapturing] = useState(false);
@@ -2341,124 +2359,88 @@ function PlannerApp() {
     const [themeOverrides, setThemeOverrides] = useState({});
     const [scanArchived, setScanArchived] = useState(SCAN_ARCHIVED_DEFAULT);
 
-    // Scope config (#plannerConfig) — loaded on mount, saved on change (debounced).
-    // Drives include/exclude subtree filtering at scan time.
+    // Scope (include/exclude subtrees) — labels/relations on the planner note.
     const [config, setConfig] = useState(DEFAULT_PLANNER_CONFIG);
-    const [configNoteId, setConfigNoteId] = useState(null);
-    const [stateNoteId, setStateNoteId] = useState(null);  // for scan exclusion
     const [configLoaded, setConfigLoaded] = useState(false);
     const [showConfig, setShowConfig] = useState(false);
     const [pendingClear, setPendingClear] = useState(null);
-    const [pendingCompact, setPendingCompact] = useState(null);  // { removed, data } | null
     const [contextMenu, setContextMenu] = useState(null);        // { task, x, y } | null
-    const [compacting, setCompacting] = useState(false);
     const configSaveDebounceRef = useRef(null);
     const configReloadDebounceRef = useRef(null);
-    const skipFirstConfigSaveRef = useRef(true);  // skip the state-from-load save
+    const skipFirstConfigSaveRef = useRef(true);
 
-    // Filters: persisted in plannerData._filters as { kinds: [], tags: [] }
-    const [filters, setFilters] = useState({ kinds: new Set(), tags: new Set(), tagMode: 'AND' });
+    // Legacy state notes (older versions) and the migration offer.
+    const [legacy, setLegacy] = useState(null);       // { stateNoteId, configNoteId, data } | null
+    const [migration, setMigration] = useState(null); // { items, orphans, open, running, done } | null
+
+    const [filters, setFilters] = useState(() => {
+        const f = initialPrefs.filters || {};
+        return { kinds: new Set(f.kinds || []), tags: new Set(f.tags || []), tagMode: f.tagMode === 'OR' ? 'OR' : 'AND' };
+    });
 
     const dragState = useRef({ id: null, insertBeforeId: null, dragMoved: false });
     const contextMenuRef = useRef(null);
     const [insertMarker, setInsertMarker] = useState({ col: null, beforeId: null });
     const [isResizing, setIsResizing] = useState(false);
 
-    // Resolved theme: defaults merged with label-based overrides.
     const theme = useMemo(() => resolveTheme(themeOverrides), [themeOverrides]);
-
-    // Inject CSS whenever the resolved theme changes (and once on mount).
     useEffect(() => { injectStyle(buildStyle(theme)); }, [theme]);
-
-    // Keep the ref aligned with state for use inside functional updaters.
     useEffect(() => { allTasksRef.current = allTasks; }, [allTasks]);
 
-    /* Schedule a fetched task per its @date suffix if not already planned.
-       Returns updated plannerData or the same reference if no changes. */
-    const applyDateSuffixes = useCallback((tasks, currentData) => {
-        const updates = {};
-        let changed = false;
-        for (const t of tasks) {
-            if (currentData[t.id]) continue;
-            if (t.isoDate) {
-                updates[t.id] = t.isoDate;
-                changed = true;
-            }
-        }
-        return changed ? { ...currentData, ...updates } : currentData;
-    }, []);
+    /* Tasks as shown: scanned tasks with any in-flight token changes applied. */
+    const viewTasks = useMemo(() => {
+        if (!pending.size) return allTasks;
+        return allTasks.map(t => {
+            const o = pending.get(t.id);
+            if (!o) return t;
+            const next = { ...t };
+            if ('date' in o) next.isoDate = o.date || null;
+            if ('priority' in o) next.priority = o.priority || null;
+            if ('progress' in o) next.progress = o.progress || 0;
+            return next;
+        });
+    }, [allTasks, pending]);
+    const viewTasksRef = useRef([]);
+    useEffect(() => { viewTasksRef.current = viewTasks; }, [viewTasks]);
 
-    /* Initial load. The #plannerdata and #plannerConfig notes are auto-created
-       here on first run (idempotent on every later load). */
+    /* Notes the planner must never scan: its code/render notes + legacy notes. */
+    const systemNoteIds = useMemo(() => {
+        const ids = [];
+        if (api.startNote) ids.push(api.startNote.noteId);
+        if (api.currentNote) ids.push(api.currentNote.noteId);
+        if (legacy && legacy.stateNoteId) ids.push(legacy.stateNoteId);
+        if (legacy && legacy.configNoteId) ids.push(legacy.configNoteId);
+        return [...new Set(ids)];
+    }, [legacy]);
+
+    /* Initial load. */
     useEffect(() => {
         (async () => {
             try {
-                const parentId = api.startNote ? api.startNote.noteId : 'root';
-                const ensured = await ensurePlannerNote(parentId);
-                setStateNoteId(ensured.noteId);
-                const ensuredCfg = await ensurePlannerConfig(parentId);
-
-                const { config: loadedCfg, configNoteId: cfgId } = await loadPlannerConfig();
-                setConfigNoteId(cfgId || ensuredCfg.noteId || null);
-
-                const loaded = await loadPlannerData();
-                const data = loaded.data || {};
-
-                const isValidMode = (m) => [VIEW_MODES.WEEK, VIEW_MODES.WORK, VIEW_MODES.DAY].includes(m);
-                const initialViewMode = isValidMode(data._viewMode) ? data._viewMode : VIEW_MODES.WEEK;
-                data._viewMode = initialViewMode;  // normalise so it round-trips cleanly
-
-                setConfig(loadedCfg);
+                const st = await loadPlannerSettings(plannerNoteId);
+                setConfig(st.config);
                 setConfigLoaded(true);
-                setViewMode(initialViewMode);
-                // weekOffset/dayOffset aren't persisted — always open on today.
+                setColorOverrides(st.colorOverrides);
+                setThemeOverrides(st.themeOverrides);
+                setScanArchived(st.scanArchived !== false);
+                if (typeof initialPrefs.backlogWidth !== 'number' && st.labelWidth) setBacklogWidth(st.labelWidth);
 
-                if (data._filters) {
-                    setFilters({
-                        kinds: new Set(data._filters.kinds || []),
-                        tags: new Set(data._filters.tags || []),
-                        tagMode: data._filters.tagMode === 'OR' ? 'OR' : 'AND',
-                    });
-                }
-                const persistedWidth = data._backlogWidth;
-                if (typeof persistedWidth === 'number' &&
-                    persistedWidth >= BACKLOG_WIDTH_MIN &&
-                    persistedWidth <= BACKLOG_WIDTH_MAX) {
-                    setBacklogWidth(persistedWidth);
-                } else if (loaded.labelWidth) {
-                    setBacklogWidth(loaded.labelWidth);
-                }
-                setColorOverrides(loaded.colorOverrides);
-                setThemeOverrides(loaded.themeOverrides);
-                setScanArchived(loaded.scanArchived !== false);
-
-                // Notes the scan must never pick up: host JSX + state + config.
-                const sysIds = [];
-                if (api.startNote) sysIds.push(api.startNote.noteId);
-                if (api.currentNote) sysIds.push(api.currentNote.noteId);
-                sysIds.push(ensured.noteId);
-                if (cfgId) sysIds.push(cfgId);
-                else if (ensuredCfg.noteId) sysIds.push(ensuredCfg.noteId);
-
-                // Include mode with no subtrees scans nothing — skip the scan.
-                const includeEmpty = loadedCfg.mode === 'include'
-                    && (!loadedCfg.subtrees || loadedCfg.subtrees.length === 0);
-
+                const sysIds = [api.startNote && api.startNote.noteId, api.currentNote && api.currentNote.noteId,
+                    st.legacyStateNoteId, st.legacyConfigNoteId].filter(Boolean);
+                const includeEmpty = st.config.mode === 'include' && !(st.config.subtrees || []).length;
                 let tasks = [];
                 if (!includeEmpty) {
-                    const opts = {
-                        scanArchived: loaded.scanArchived !== false,
-                        config: loadedCfg,
-                        systemNoteIds: [...new Set(sysIds)],
-                    };
-                    const [inlineTasks, attrTasks] = await Promise.all([
-                        fetchAllTasks(opts),
-                        fetchAttributeTasks(opts),
-                    ]);
+                    const opts = { scanArchived: st.scanArchived !== false, config: st.config, systemNoteIds: [...new Set(sysIds)] };
+                    const [inlineTasks, attrTasks] = await Promise.all([fetchAllTasks(opts), fetchAttributeTasks(opts)]);
                     tasks = [...inlineTasks, ...attrTasks];
                 }
                 setAllTasks(tasks);
-                setPlannerData(applyDateSuffixes(tasks, data));
+
+                if (st.legacyStateNoteId || st.legacyConfigNoteId) {
+                    const data = st.legacyStateNoteId ? (await loadLegacyState(st.legacyStateNoteId)) || {} : {};
+                    setLegacy({ stateNoteId: st.legacyStateNoteId, configNoteId: st.legacyConfigNoteId, data });
+                    setMigration({ ...planMigration(data, tasks), open: false, running: false, done: 0 });
+                }
             } catch (err) {
                 console.error(err);
                 setError(String(err.message || err));
@@ -2468,137 +2450,68 @@ function PlannerApp() {
         })();
     }, []);
 
-    /* Persist plannerData on change (skipping initial load).
-       Each persist effect has its own skip-on-mount flag. */
-    const skipFirstSave = useRef(true);
-    // Real time: the last few JSON states we wrote to #plannerdata (events for
-    // our own saves can arrive late and out of order — never adopt those), and
-    // a one-shot flag to not write back state we just adopted from elsewhere.
-    const lastSavedStateRef = useRef([]);
-    const skipNextSaveRef = useRef(false);
+    /* Per-device prefs. */
+    useEffect(() => { savePrefs({ viewMode }); }, [viewMode]);
     useEffect(() => {
-        if (skipFirstSave.current) { skipFirstSave.current = false; return; }
-        if (skipNextSaveRef.current) { skipNextSaveRef.current = false; return; }
-        lastSavedStateRef.current = [...lastSavedStateRef.current.slice(-9), JSON.stringify(plannerData)];
-        savePlannerData(plannerData).catch(err => console.error('save:', err));
-    }, [plannerData]);
-
-    /* Persist filters into plannerData when they change */
-    const skipFirstFilterSync = useRef(true);
-    useEffect(() => {
-        if (skipFirstFilterSync.current) { skipFirstFilterSync.current = false; return; }
-        setPlannerData(prev => ({
-            ...prev,
-            _filters: {
-                kinds: Array.from(filters.kinds),
-                tags: Array.from(filters.tags),
-                tagMode: filters.tagMode || 'AND',
-            },
-        }));
+        savePrefs({ filters: { kinds: [...filters.kinds], tags: [...filters.tags], tagMode: filters.tagMode || 'AND' } });
     }, [filters]);
 
-    /* Persist view mode into #plannerdata (next to _filters); the write
-       triggers the savePlannerData effect above. */
-    const skipFirstViewSync = useRef(true);
-    useEffect(() => {
-        if (skipFirstViewSync.current) { skipFirstViewSync.current = false; return; }
-        setPlannerData(prev => (prev._viewMode === viewMode ? prev : { ...prev, _viewMode: viewMode }));
-    }, [viewMode]);
-
-    /* Notes the planner must never scan (this JSX note + state + config). */
-    const systemNoteIds = useMemo(() => {
-        const ids = [];
-        if (api.startNote) ids.push(api.startNote.noteId);
-        if (api.currentNote) ids.push(api.currentNote.noteId);
-        if (stateNoteId) ids.push(stateNoteId);
-        if (configNoteId) ids.push(configNoteId);
-        return [...new Set(ids)];
-    }, [stateNoteId, configNoteId]);
-
-    /* Include mode with no subtrees would scan nothing — skip the scan
-       and surface a hint in the config panel instead. */
-    const includeEmpty = config.mode === 'include'
-        && (!config.subtrees || config.subtrees.length === 0);
-
+    const includeEmpty = config.mode === 'include' && (!config.subtrees || config.subtrees.length === 0);
     const scopeConfigKey = useMemo(() => JSON.stringify({
         mode: config.mode,
         subtrees: (config.subtrees || []).map(s => s.noteId),
     }), [config.mode, config.subtrees]);
 
-    /* Full rescan (⟳ button). Honors current scope config and system exclusions. */
+    /* Full rescan (⟳ button). */
     const reload = useCallback(async () => {
         try {
-            if (includeEmpty) {
-                setAllTasks([]);   // nothing to scan; preserve JSON state
-                return;
-            }
+            if (includeEmpty) { setAllTasks([]); return; }
             const [inlineTasks, attrTasks] = await Promise.all([
                 fetchAllTasks({ scanArchived, config, systemNoteIds }),
                 fetchAttributeTasks({ scanArchived, config, systemNoteIds }),
             ]);
-            const tasks = [...inlineTasks, ...attrTasks];
-            setAllTasks(tasks);
-            setPlannerData(prev => applyDateSuffixes(tasks, prev));
+            setAllTasks([...inlineTasks, ...attrTasks]);
         } catch (err) {
             console.error('reload:', err);
             setError(String(err.message || err));
         }
-    }, [applyDateSuffixes, scanArchived, config, systemNoteIds, includeEmpty]);
+    }, [scanArchived, config, systemNoteIds, includeEmpty]);
 
-    /* Persist scope config on change (debounced). The note exists by now. */
+    /* Persist scope onto the planner note (debounced), then rescan. */
     useEffect(() => {
         if (!configLoaded) return;
-        if (skipFirstConfigSaveRef.current) {
-            skipFirstConfigSaveRef.current = false;
-            return;
-        }
+        if (skipFirstConfigSaveRef.current) { skipFirstConfigSaveRef.current = false; return; }
         clearTimeout(configSaveDebounceRef.current);
         configSaveDebounceRef.current = setTimeout(async () => {
-            try {
-                await savePlannerConfig(config);
-            } catch (err) {
-                console.error('Config save failed:', err);
-                setError(String(err.message || err));
-            }
+            try { if (plannerNoteId) await savePlannerScope(plannerNoteId, config); }
+            catch (err) { console.error('Scope save failed:', err); setError(String(err.message || err)); }
         }, 400);
         return () => clearTimeout(configSaveDebounceRef.current);
     }, [config, configLoaded]);
 
-    /* Auto-rescan when scope config changes (debounced), so the user doesn't
-       have to press ⟳. */
     const skipFirstConfigReloadRef = useRef(true);
     useEffect(() => {
         if (!configLoaded) return;
-        if (skipFirstConfigReloadRef.current) {
-            skipFirstConfigReloadRef.current = false;
-            return;
-        }
+        if (skipFirstConfigReloadRef.current) { skipFirstConfigReloadRef.current = false; return; }
         clearTimeout(configReloadDebounceRef.current);
-        configReloadDebounceRef.current = setTimeout(() => {
-            reload();
-        }, 500);
+        configReloadDebounceRef.current = setTimeout(() => { reload(); }, 500);
         return () => clearTimeout(configReloadDebounceRef.current);
         // eslint-disable-next-line — reload uses the latest config; only scope changes rescan.
     }, [scopeConfigKey, configLoaded]);
 
-    /* Single-note rescan after mark-done/capture. Replaces that note's tasks
-       with freshly-scanned ones, keeping per-kind indices accurate. */
+    /* Single-note rescan: replaces that note's inline tasks. */
     const reloadNote = useCallback(async (noteId) => {
         try {
             const fresh = await fetchTasksForNote(noteId, { scanArchived });
-            const before = allTasksRef.current.filter(t => t.noteId === noteId).map(t => t.id).sort().join('|');
+            const before = allTasksRef.current.filter(t => t.noteId === noteId && !t.isAttributeTask).map(t => t.id).sort().join('|');
             const after = fresh.map(t => t.id).sort().join('|');
             if (before !== after) unsettlePointer();   // cards shift: see pointerSettled
-            setAllTasks(prev => {
-                const others = prev.filter(t => t.noteId !== noteId);
-                return [...others, ...fresh];
-            });
-            setPlannerData(prev => applyDateSuffixes(fresh, prev));
+            setAllTasks(prev => [...prev.filter(t => t.noteId !== noteId || t.isAttributeTask), ...fresh]);
         } catch (err) {
             console.error('reloadNote:', err);
-            await reload();   // fall back to a full reload
+            await reload();
         }
-    }, [applyDateSuffixes, scanArchived, reload]);
+    }, [scanArchived, reload]);
 
     /* ── Real time ─────────────────────────────────────────────────────
        React to note changes anywhere (this window, other windows, sync, the
@@ -2607,39 +2520,18 @@ function PlannerApp() {
            in scope → re-fetch just that note
          - a changed note outside a narrowed scope, a #todo/#email/#archived
            label change, or a large burst → one full rescan
-         - an external change to the #plannerdata note → adopt it, so the
-           board's in-memory state never overwrites another writer's change
        Changes are batched for 400 ms. */
     const rtRef = useRef({});
-    rtRef.current = { reload, reloadNote, stateNoteId, configNoteId, config, systemNoteIds };
+    rtRef.current = { reload, reloadNote, config, systemNoteIds };
     useEffect(() => {
-        const pending = { ids: new Set(), attrs: false, timer: null };
+        const pendingIds = { ids: new Set(), attrs: false, timer: null };
         const flush = async () => {
-            const { reload, reloadNote, stateNoteId, configNoteId, config, systemNoteIds } = rtRef.current;
-            const ids = [...pending.ids];
-            const attrs = pending.attrs;
-            pending.ids.clear();
-            pending.attrs = false;
-
-            if (stateNoteId && ids.includes(stateNoteId)) {
-                try {
-                    const raw = await runOnBackend(id => {
-                        const n = api.getNote(id);
-                        return n ? n.getContent() : null;
-                    }, [stateNoteId]);
-                    if (raw) {
-                        const parsed = JSON.parse(raw);
-                        const json = JSON.stringify(parsed);
-                        if (!lastSavedStateRef.current.includes(json)) {
-                            lastSavedStateRef.current = [...lastSavedStateRef.current.slice(-9), json];
-                            skipNextSaveRef.current = true;
-                            setPlannerData(parsed);
-                        }
-                    }
-                } catch (err) { console.error('realtime state:', err); }
-            }
-
-            const skip = new Set([stateNoteId, configNoteId, ...(systemNoteIds || [])]);
+            const { reload, reloadNote, config, systemNoteIds } = rtRef.current;
+            const ids = [...pendingIds.ids];
+            const attrs = pendingIds.attrs;
+            pendingIds.ids.clear();
+            pendingIds.attrs = false;
+            const skip = new Set(systemNoteIds || []);
             const noteIds = ids.filter(id => !skip.has(id));
             if (!noteIds.length && !attrs) return;
             const wholeTree = config.mode !== 'include' && !(config.subtrees || []).length;
@@ -2653,51 +2545,56 @@ function PlannerApp() {
         const unsubscribe = onEntitiesReloaded((lr) => {
             const { ids, attrs } = readLoadResults(lr);
             if (!ids.size && !attrs) return;
-            ids.forEach(id => pending.ids.add(id));
-            pending.attrs = pending.attrs || attrs;
-            clearTimeout(pending.timer);
-            pending.timer = setTimeout(flush, 400);
+            ids.forEach(id => pendingIds.ids.add(id));
+            pendingIds.attrs = pendingIds.attrs || attrs;
+            clearTimeout(pendingIds.timer);
+            pendingIds.timer = setTimeout(flush, 400);
         });
-        return () => { clearTimeout(pending.timer); unsubscribe(); };
+        return () => { clearTimeout(pendingIds.timer); unsubscribe(); };
     }, []);
+
+    /* Write token changes ({date, priority, progress}) into a task's line (or
+       label value for whole-note tasks). The card moves at once (optimistic);
+       the note is then re-read so the board reflects the actual text. */
+    const writeTask = useCallback(async (task, changes) => {
+        if (!task || !changes || !Object.keys(changes).length) return;
+        setPending(prev => {
+            const n = new Map(prev);
+            n.set(task.id, { ...(n.get(task.id) || {}), ...changes });
+            return n;
+        });
+        try {
+            if (task.isAttributeTask) {
+                await serialWrite(() => rewriteAttrTokens(task, changes));
+                await reload();
+            } else {
+                const res = await serialWrite(() => rewriteTaskTokens(task, changes, task.text));
+                if (res && res.matched === false) await reload();   // line moved/edited: resync
+                else await reloadNote(task.noteId);
+            }
+        } catch (err) {
+            console.error('writeTask:', err);
+            alert(`Couldn't update the task line: ${err.message || err}`);
+            await reload();
+        } finally {
+            setPending(prev => { const n = new Map(prev); n.delete(task.id); return n; });
+        }
+    }, [serialWrite, reload, reloadNote]);
 
     /* Close a one-off task (mode 'done' | 'cancel'). The card is marked
        "closing" (faded, unclickable) but kept in its slot until the note write
-       finishes; only then is it removed and the cards below move up. Removing
-       it up front (the old behaviour) slid the next card under the pointer, so
-       a double-click or quick second click closed that card too. */
+       finishes; only then is it removed and the cards below move up. */
     const closeTask = useCallback(async (task, mode) => {
         setClosingIds(prev => new Set(prev).add(task.id));
         const dropFromBoard = () => {
             unsettlePointer();
             setAllTasks(prev => prev.filter(t => t.id !== task.id));
-            setPlannerData(prev => {
-                const next = { ...prev };
-                const oldDay = next[task.id];
-                delete next[task.id];
-                if (oldDay && next._order && next._order[oldDay]) {
-                    next._order = {
-                        ...next._order,
-                        [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                    };
-                }
-                if (next._progress && task.id in next._progress) {
-                    const nextProgress = { ...next._progress };
-                    delete nextProgress[task.id];
-                    next._progress = nextProgress;
-                }
-                return next;
-            });
         };
         try {
             if (task.isAttributeTask) {
-                // #<label>=done / =cancelled on the note; no line rewrite or rescan.
                 await serialWrite(() => markAttributeTaskDone(task, mode === 'cancel' ? 'cancelled' : 'done'));
                 dropFromBoard();
             } else {
-                // Rewrite the source line (index + text verified), then rescan the
-                // note to refresh its per-kind indices. If the backend had to fall
-                // back (note edited underneath us), do a full reload instead.
                 const res = await serialWrite(() => markTaskDone(task, theme.colorDoneText, task.text, mode));
                 dropFromBoard();
                 if (res && res.matched === false) await reload();
@@ -2712,101 +2609,33 @@ function PlannerApp() {
         }
     }, [reload, reloadNote, theme, serialWrite]);
 
-    /* Mark done: recurring → advance date; one-off → closeTask. */
+    /* Mark done: recurring → write the next due date (and reset progress);
+       one-off → closeTask. */
     const markDone = useCallback(async (task) => {
-        // Recurring tasks don't get marked DONE: completion advances the due
-        // date along the cadence grid (see nextRecurDate), relocates the card,
-        // and leaves the source line intact so it recurs. Only #plannerdata
-        // changes — no note write, no re-scan.
         if (task.interval) {
             unsettlePointer();   // the card moves away at once
-            const todayIso = toLocalIsoDate(todayBase());
-            setPlannerData(prev => {
-                let next = { ...prev };
-                const oldDay = next[task.id];
-                const newDate = nextRecurDate(oldDay, task.interval, todayIso);
-                if (oldDay && oldDay !== newDate && next._order && next._order[oldDay]) {
-                    next._order = {
-                        ...next._order,
-                        [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                    };
-                }
-                next[task.id] = newDate;                       // advance + relocate
-                next = withOrderUpdate(next, newDate, task.id, null, allTasksRef.current);
-                if (next._progress && task.id in next._progress) {  // fresh cycle
-                    const nextProgress = { ...next._progress };
-                    delete nextProgress[task.id];
-                    next._progress = nextProgress;
-                }
-                return next;
-            });
+            const next = nextRecurDate(task.isoDate, task.interval, toLocalIsoDate(todayBase()));
+            await writeTask(task, task.progress ? { date: next, progress: null } : { date: next });
             return;
         }
-
-        // One-off: rewrite the source line (see closeTask).
         await closeTask(task, 'done');
-    }, [closeTask]);
+    }, [closeTask, writeTask]);
 
-    /* Cancel (✕): close the task without completing it. Inline tasks are
-       rewritten to a greyed, struck-through CANCELLED line; attribute tasks get
-       #<label>=cancelled. Unlike ✓, this also applies to recurring tasks — the
-       source line is rewritten, which ends the recurrence. */
     const cancelTask = useCallback(async (task) => {
         await closeTask(task, 'cancel');
     }, [closeTask]);
 
-    /* Dismiss an overdue badge: clear the stored schedule so the task drops
-       back to the backlog as unscheduled. */
-    /* Keep the source line's @date in step with where the card was put:
-       drag, right-click move and overdue-dismiss all call this after updating
-       #plannerdata. Attribute (whole-note) tasks only use #plannerdata. */
-    const syncDateToSource = useCallback(async (task, targetIso) => {
-        if (!task || task.isAttributeTask) return;
-        try {
-            const res = await serialWrite(() => rewriteTaskDate(task, targetIso || null, task.text));
-            if (!res || !res.ok) {
-                if (res && res.matched === false) await reload();   // note shifted: resync
-                return;
-            }
-            if (!res.changed) return;
-            const newId = taskIdFor(task.noteId, task.kind, res.text);
-            if (newId !== task.id) {
-                setPlannerData(prev => rekeyPlannerData(prev, task.id, newId));
-                setAllTasks(prev => prev.map(t => (t.id === task.id ? { ...t, id: newId, text: res.text } : t)));
-            }
-            await reloadNote(task.noteId);
-        } catch (err) {
-            console.error('syncDateToSource:', err);
-        }
-    }, [reload, reloadNote, serialWrite]);
-
+    /* Overdue badge ×: keep the task, remove its date (back to Backlog). */
     const dismissOverdue = useCallback((task) => {
-        setPlannerData(prev => {
-            const oldDay = prev[task.id];
-            if (!oldDay) return prev;   // nothing to dismiss
-            const next = { ...prev };
-            delete next[task.id];
-            if (next._order && next._order[oldDay]) {
-                next._order = {
-                    ...next._order,
-                    [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                };
-            }
-            return next;
-        });
-        syncDateToSource(task, null);
-    }, [syncDateToSource]);
+        writeTask(task, { date: null });
+    }, [writeTask]);
 
     const capture = useCallback(async (rawText) => {
         setCapturing(true);
         try {
             const dailyNote = await appendTodoToToday(rawText);
-            // Re-scan only today's daily note for the newly-added task.
-            if (dailyNote && dailyNote.noteId) {
-                await reloadNote(dailyNote.noteId);
-            } else {
-                await reload();   // shouldn't happen, but fall back
-            }
+            if (dailyNote && dailyNote.noteId) await reloadNote(dailyNote.noteId);
+            else await reload();
         } catch (err) {
             console.error('capture:', err);
             alert(`Capture failed: ${err.message || err}`);
@@ -2815,24 +2644,23 @@ function PlannerApp() {
         }
     }, [reload, reloadNote]);
 
-    /* Set a task's progress (0/25/50/75) in _progress, keyed by task id;
-       0 removes the key. Completion is the separate ✓ button (markDone). */
+    /* Progress bar click → [n%] in the line (0 removes it). */
     const setProgress = useCallback((task, value) => {
-        const v = Math.max(0, Math.min(75, Math.round(value)));
-        setPlannerData(prev => {
-            const cur = prev._progress || {};
-            const nextProgress = { ...cur };
-            if (v === 0) delete nextProgress[task.id];
-            else nextProgress[task.id] = v;
-            return { ...prev, _progress: nextProgress };
-        });
-    }, []);
+        const v = Math.max(0, Math.min(100, Math.round(value)));
+        writeTask(task, { progress: v || null });
+    }, [writeTask]);
+
+    const setPriority = useCallback((task, prio) => {
+        setContextMenu(null);
+        if ((task.priority || null) === (prio || null)) return;
+        writeTask(task, { priority: prio || null });
+    }, [writeTask]);
 
     /* Drag */
     const onCardDragStart = useCallback((task, e) => {
         dragState.current.id = task.id;
         dragState.current.dragMoved = true;
-        dragState.current.dragEndedAt = 0;   // not ended yet
+        dragState.current.dragEndedAt = 0;
         e.dataTransfer.effectAllowed = 'move';
         setTimeout(() => {
             const el = e.target.closest('.pl-task');
@@ -2846,21 +2674,17 @@ function PlannerApp() {
         setInsertMarker({ col: null, beforeId: null });
         dragState.current.id = null;
         dragState.current.insertBeforeId = null;
-        // Record when the drag ended instead of clearing a flag on a fixed
-        // timer. The synthetic click that some browsers fire right after a
-        // drop arrives within a few ms; onCardClick/openCardContextMenu suppress
-        // only within that tight window, so a real click a moment later is never
-        // swallowed and a phantom open can't slip through on a slow device.
+        // Record when the drag ended; the synthetic click some browsers fire
+        // right after a drop is suppressed only within a tight window.
         dragState.current.dragMoved = true;
         dragState.current.dragEndedAt = Date.now();
     }, []);
 
-    // True only for the synthetic click immediately following a drop.
     const justDragged = useCallback(() => {
         if (!dragState.current.dragMoved) return false;
         const since = Date.now() - (dragState.current.dragEndedAt || 0);
-        if (since <= 120) return true;   // within the post-drop click window
-        dragState.current.dragMoved = false;  // window passed — it was a real click
+        if (since <= 120) return true;
+        dragState.current.dragMoved = false;
         return false;
     }, []);
 
@@ -2891,49 +2715,47 @@ function PlannerApp() {
         }
     }, []);
 
+    const filtersRef = useRef(filters);
+    useEffect(() => { filtersRef.current = filters; }, [filters]);
+
+    /* Drop: the column sets the day (Backlog = no date); the slot sets the
+       priority — dropped under a card it takes that card's priority, dropped at
+       the very top of a column it becomes !1. Dropping at the end of another
+       column keeps the card's own priority. */
     const onZoneDrop = useCallback((col, e) => {
         e.preventDefault();
         const zone = e.currentTarget;
         zone.classList.remove('drag-over');
         const id = dragState.current.id;
-        if (!id) return;
-
-        setPlannerData(prev => {
-            let next = { ...prev };
-            if (col === 'backlog') {
-                const oldDay = next[id];
-                delete next[id];
-                if (oldDay && next._order && next._order[oldDay]) {
-                    next._order = {
-                        ...next._order,
-                        [oldDay]: next._order[oldDay].filter(x => x !== id),
-                    };
-                }
-                const insertBefore = dragState.current.insertBeforeId === '__end__'
-                    ? null
-                    : dragState.current.insertBeforeId;
-                next = withOrderUpdate(next, 'backlog', id, insertBefore, allTasksRef.current, toLocalIsoDate(todayBase()));
-            } else {
-                const oldDay = next[id];
-                if (oldDay && oldDay !== col && next._order && next._order[oldDay]) {
-                    next._order = {
-                        ...next._order,
-                        [oldDay]: next._order[oldDay].filter(x => x !== id),
-                    };
-                }
-                next[id] = col;
-                const insertBefore = dragState.current.insertBeforeId === '__end__'
-                    ? null
-                    : dragState.current.insertBeforeId;
-                next = withOrderUpdate(next, col, id, insertBefore, allTasksRef.current);
-            }
-            return next;
-        });
+        const insertBefore = dragState.current.insertBeforeId;
         setInsertMarker({ col: null, beforeId: null });
-        // Write the new day into the source line's @date (or drop it for Backlog).
-        const droppedTask = allTasksRef.current.find(t => t.id === id);
-        syncDateToSource(droppedTask, col === 'backlog' ? null : col);
-    }, [syncDateToSource]);
+        if (!id) return;
+        const task = viewTasksRef.current.find(t => t.id === id);
+        if (!task) return;
+
+        const todayIso = toLocalIsoDate(todayBase());
+        const visible = applyFilters(viewTasksRef.current, filtersRef.current);
+        const colTasks = (col === 'backlog' ? getBacklog(visible, todayIso) : getDayTasks(visible, col))
+            .filter(t => t.id !== id);
+        const inBacklogNow = !task.isoDate || task.isoDate < todayIso;
+        const sameColumn = col === 'backlog' ? inBacklogNow : task.isoDate === col;
+
+        const changes = {};
+        const targetDate = col === 'backlog' ? null : col;
+        if (col === 'backlog' ? !!task.isoDate : task.isoDate !== col) changes.date = targetDate;
+
+        let prio;   // undefined = leave as is
+        if (insertBefore && insertBefore !== '__end__') {
+            const idx = colTasks.findIndex(t => t.id === insertBefore);
+            if (idx === 0) prio = 1;
+            else if (idx > 0) prio = colTasks[idx - 1].priority || null;
+        } else if (sameColumn && colTasks.length) {
+            prio = colTasks[colTasks.length - 1].priority || null;
+        }
+        if (prio !== undefined && prio !== (task.priority || null)) changes.priority = prio;
+
+        writeTask(task, changes);
+    }, [writeTask]);
 
     /* Resize */
     const backlogWidthRef = useRef(backlogWidth);
@@ -2946,7 +2768,6 @@ function PlannerApp() {
         const startWidth = backlogWidth;
         setIsResizing(true);
         document.body.classList.add('pl-resizing');
-
         const onMove = (ev) => {
             let w = startWidth + (ev.clientX - startX);
             if (w < BACKLOG_WIDTH_MIN) w = BACKLOG_WIDTH_MIN;
@@ -2958,7 +2779,7 @@ function PlannerApp() {
             document.removeEventListener('mouseup', onUp);
             setIsResizing(false);
             document.body.classList.remove('pl-resizing');
-            setPlannerData(prev => ({ ...prev, _backlogWidth: Math.round(backlogWidthRef.current) }));
+            savePrefs({ backlogWidth: Math.round(backlogWidthRef.current) });
         };
         document.addEventListener('mousemove', onMove);
         document.addEventListener('mouseup', onUp);
@@ -2971,47 +2792,22 @@ function PlannerApp() {
     }, [viewMode]);
 
     const moveTaskFromMenu = useCallback((task, targetIso) => {
-        setPlannerData(prev => {
-            let next = { ...prev };
-            const oldDay = next[task.id];
-            if (oldDay && next._order && next._order[oldDay]) {
-                next._order = {
-                    ...next._order,
-                    [oldDay]: next._order[oldDay].filter(id => id !== task.id),
-                };
-            }
-
-            if (!targetIso) {
-                delete next[task.id];
-                next = withOrderUpdate(next, 'backlog', task.id, null, allTasksRef.current, toLocalIsoDate(todayBase()));
-            } else {
-                next[task.id] = targetIso;
-                next = withOrderUpdate(next, targetIso, task.id, null, allTasksRef.current);
-            }
-            return next;
-        });
-
         setContextMenu(null);
         if (targetIso) jumpToScheduledDate(targetIso);
-        syncDateToSource(task, targetIso || null);
-    }, [jumpToScheduledDate, syncDateToSource]);
+        if ((task.isoDate || null) === (targetIso || null)) return;
+        writeTask(task, { date: targetIso || null });
+    }, [jumpToScheduledDate, writeTask]);
 
     const openCardContextMenu = useCallback((task, e) => {
         e.preventDefault();
         e.stopPropagation();
         if (justDragged()) return;
-        // Rough first-paint estimate keeps the menu near the cursor and on-screen
-        // before it's measured; the effect below corrects it from the menu's
-        // actual rendered size, so these numbers don't have to track its content.
-        const EST_W = 210, EST_H = 235;
+        const EST_W = 210, EST_H = 300;
         const x = Math.min(e.clientX, Math.max(8, window.innerWidth - EST_W - 8));
         const y = Math.min(e.clientY, Math.max(8, window.innerHeight - EST_H - 8));
-        // Keep the raw point so the corrective effect can re-clamp from it.
         setContextMenu({ task, x, y, rawX: e.clientX, rawY: e.clientY });
     }, [justDragged]);
 
-    // After the menu renders, measure it and re-clamp within the viewport so the
-    // position is correct regardless of how many items / how long the labels are.
     useEffect(() => {
         if (!contextMenu || !contextMenuRef.current) return;
         const rect = contextMenuRef.current.getBoundingClientRect();
@@ -3022,8 +2818,6 @@ function PlannerApp() {
         if (Math.abs(x - contextMenu.x) > 1 || Math.abs(y - contextMenu.y) > 1) {
             setContextMenu(prev => (prev ? { ...prev, x, y } : prev));
         }
-        // Re-run only when a new menu opens (task/raw point changes), not on the
-        // self-correcting x/y update — guard above prevents an update loop anyway.
         // eslint-disable-next-line
     }, [contextMenu && contextMenu.task, contextMenu && contextMenu.rawX, contextMenu && contextMenu.rawY]);
 
@@ -3041,8 +2835,6 @@ function PlannerApp() {
         };
     }, [contextMenu]);
 
-    /* Open the source note: split panel by default; new tab on
-       Ctrl/Cmd/Shift/middle-click. Falls back to activateNote. */
     /* Plain click opens the task's note in ONE side split, reused across clicks:
        the first click opens a split and remembers its context id; later clicks
        point that same split at the new note (as long as it's still open and in
@@ -3076,7 +2868,6 @@ function PlannerApp() {
                 }
                 const before = new Set(tm.noteContexts.map(c => c.ntxId));
                 await api.openSplitWithNote(task.noteId, true);
-                // The new split's context appears shortly after; remember it.
                 for (let i = 0; i < 20; i++) {
                     const created = tm.noteContexts.find(c => !before.has(c.ntxId));
                     if (created) { previewNtxId.current = created.ntxId; break; }
@@ -3093,115 +2884,61 @@ function PlannerApp() {
     }, [justDragged]);
 
     const requestClearVisible = useCallback((e, visibleKeys, scopeLabel) => {
-        if (e) {
-            e.preventDefault();
-            e.stopPropagation();
-        }
-        setPendingClear({
-            keys: Array.from(visibleKeys),
-            scopeLabel,
-        });
+        if (e) { e.preventDefault(); e.stopPropagation(); }
+        setPendingClear({ keys: Array.from(visibleKeys), scopeLabel });
     }, []);
 
-    /* Clear the visible days: every task scheduled on them goes back to the
-       Backlog — the #plannerdata entry is dropped AND the @date is removed from
-       its source line (same as dragging the card to Backlog), so the next scan
-       can't pin it straight back from the text. */
+    /* Clear the visible days: every task on them goes back to the Backlog —
+       its @date is removed from the line (or label value). */
     const confirmClearVisible = useCallback(async () => {
         if (!pendingClear) return;
         const keys = new Set(pendingClear.keys);
-        const affected = allTasks.filter(t => keys.has(plannerData[t.id]));
-        setPlannerData(prev => {
-            const next = { ...prev };
-            for (const t of affected) delete next[t.id];
-            if (next._order) {
-                const order = { ...next._order };
-                for (const k of keys) delete order[k];
-                next._order = order;
-            }
-            return next;
-        });
+        const affected = viewTasksRef.current.filter(t => t.isoDate && keys.has(t.isoDate));
         setPendingClear(null);
         unsettlePointer();
+        await Promise.all(affected.map(t => writeTask(t, { date: null })));
+    }, [pendingClear, writeTask]);
 
-        // Rewrite every source line first, then clean #plannerdata ONCE at the
-        // end (old and new ids). Re-keying per task (as a single drag does) is
-        // unsafe here: a real-time re-fetch between two rewrites can re-pin a
-        // not-yet-rewritten line from its old @date, and a re-key would carry
-        // that stale pin over to the new id.
-        const pairs = [];
-        for (const t of affected) {
-            if (t.isAttributeTask) { pairs.push([t.id, t.id]); continue; }
+    const cancelClearVisible = useCallback(() => setPendingClear(null), []);
+
+    /* One-time migration from the legacy #plannerdata / #plannerConfig notes. */
+    const runMigration = useCallback(async () => {
+        if (!migration || !legacy) return;
+        setMigration(m => ({ ...m, running: true, done: 0 }));
+        let done = 0;
+        let failed = 0;
+        for (const { task, ch } of migration.items) {
             try {
-                const res = await serialWrite(() => rewriteTaskDate(t, null, t.text));
-                const newId = res && res.ok && res.changed ? taskIdFor(t.noteId, t.kind, res.text) : t.id;
-                pairs.push([t.id, newId]);
+                const res = await serialWrite(() => task.isAttributeTask
+                    ? rewriteAttrTokens(task, ch)
+                    : rewriteTaskTokens(task, ch, task.text));
+                if (res && res.ok === false) failed++;
             } catch (err) {
-                console.error('clear: rewrite failed for', t.id, err);
-                pairs.push([t.id, t.id]);
+                console.error('migration item failed:', task.id, err);
+                failed++;
             }
+            done++;
+            setMigration(m => ({ ...m, done }));
         }
-        setPlannerData(prev => {
-            const next = { ...prev };
-            const ids = new Set();
-            for (const [oldId, newId] of pairs) {
-                ids.add(oldId); ids.add(newId);
-                delete next[oldId];
-                delete next[newId];
-                if (next._progress && oldId in next._progress && oldId !== newId) {
-                    next._progress = { ...next._progress, [newId]: next._progress[oldId] };
-                    delete next._progress[oldId];
-                }
-            }
-            if (next._order) {
-                const order = {};
-                for (const k in next._order) {
-                    order[k] = keys.has(k) ? [] : next._order[k].filter(id => !ids.has(id));
-                }
-                next._order = order;
-            }
-            return next;
-        });
-        for (const noteId of new Set(affected.map(t => t.noteId))) await reloadNote(noteId);
-    }, [allTasks, plannerData, pendingClear, serialWrite, reloadNote]);
-
-    const cancelClearVisible = useCallback(() => {
-        setPendingClear(null);
-    }, []);
-
-    /* Compact #plannerdata: full scan of every note (ignoring scope, including
-       archived), then drop entries for tasks that truly no longer exist. Opens
-       a confirm dialog with the count; nothing is written until confirmed. */
-    const requestCompact = useCallback(async () => {
-        setCompacting(true);
+        const d = legacy.data || {};
+        const prefPatch = {};
+        if (isValidMode(d._viewMode)) { prefPatch.viewMode = d._viewMode; setViewMode(d._viewMode); }
+        if (d._filters) {
+            prefPatch.filters = d._filters;
+            setFilters({ kinds: new Set(d._filters.kinds || []), tags: new Set(d._filters.tags || []), tagMode: d._filters.tagMode === 'OR' ? 'OR' : 'AND' });
+        }
+        if (typeof d._backlogWidth === 'number') { prefPatch.backlogWidth = d._backlogWidth; setBacklogWidth(d._backlogWidth); }
+        savePrefs(prefPatch);
         try {
-            const compactOpts = { scanArchived: true, config: { mode: 'exclude', subtrees: [] }, systemNoteIds };
-            const [inlineTasks, attrTasks, sets] = await Promise.all([
-                fetchAllTasks(compactOpts),
-                fetchAttributeTasks(compactOpts),
-                fetchNoteIdSets(),
-            ]);
-            const liveTasks = [...inlineTasks, ...attrTasks];
-            const { data, removed } = compactPlannerData(plannerData, {
-                liveIds: new Set(liveTasks.map(t => t.id)),
-                readableNoteIds: sets.readableNoteIds,
-                existingNoteIds: sets.existingNoteIds,
-            });
-            setPendingCompact({ removed, data });
+            await retireLegacyNotes(plannerNoteId, legacy.stateNoteId, legacy.configNoteId, config);
         } catch (err) {
-            console.error('compact:', err);
-            alert(`Compact failed: ${err.message || err}`);
-        } finally {
-            setCompacting(false);
+            console.error('retire legacy notes:', err);
+            alert(`Lines were migrated, but retiring the old state notes failed: ${err.message || err}`);
         }
-    }, [plannerData, systemNoteIds]);
-
-    const confirmCompact = useCallback(() => {
-        if (pendingCompact && pendingCompact.data) setPlannerData(pendingCompact.data);
-        setPendingCompact(null);
-    }, [pendingCompact]);
-
-    const cancelCompact = useCallback(() => setPendingCompact(null), []);
+        setLegacy(null);
+        setMigration(failed ? { items: [], orphans: 0, failed, finished: true } : null);
+        await reload();
+    }, [migration, legacy, serialWrite, config, reload]);
 
     /* Derived */
     const mobile = useMobile();
@@ -3215,29 +2952,17 @@ function PlannerApp() {
     const wkLabel = useMemo(() => weekLabel(visibleDateCols), [visibleDateCols]);
     const visibleKeys = useMemo(() => new Set(visibleDateCols.map(c => c.key)), [visibleDateCols]);
     const isCurrentRange = viewMode === VIEW_MODES.DAY ? dayOffset === 0 : weekOffset === 0;
-    const clearScopeLabel = viewMode === VIEW_MODES.DAY
-        ? 'day'
-        : (viewMode === VIEW_MODES.WORK ? 'workweek' : 'week');
+    const clearScopeLabel = viewMode === VIEW_MODES.DAY ? 'day' : (viewMode === VIEW_MODES.WORK ? 'workweek' : 'week');
 
-    const filteredTasks = useMemo(
-        () => applyFilters(allTasks, filters),
-        [allTasks, filters]
-    );
+    const filteredTasks = useMemo(() => applyFilters(viewTasks, filters), [viewTasks, filters]);
 
     const total = filteredTasks.length;
-    const planned = filteredTasks.filter(t => visibleKeys.has(plannerData[t.id])).length;
-    // Recomputed every render — cheap, and keeps overdue accurate if the
-    // planner is left open across midnight.
+    const planned = filteredTasks.filter(t => t.isoDate && visibleKeys.has(t.isoDate)).length;
     const todayIso = toLocalIsoDate(todayBase());
-    const backlog = useMemo(
-        () => getOrderedBacklog(filteredTasks, plannerData, todayIso),
-        [filteredTasks, plannerData, todayIso]
-    );
+    const backlog = useMemo(() => getBacklog(filteredTasks, todayIso), [filteredTasks, todayIso]);
     const overdueCount = backlog.reduce((n, t) => n + (t.isOverdue ? 1 : 0), 0);
     const unplannedCount = backlog.length - overdueCount;
     const subtreeCount = (config.subtrees || []).length;
-
-    // Backlog header text: "5 unplanned · 2 overdue" or just "5 unplanned"
     const backlogLabel = overdueCount > 0
         ? `${unplannedCount} unplanned · ${overdueCount} overdue`
         : `${unplannedCount} unplanned`;
@@ -3252,10 +2977,7 @@ function PlannerApp() {
         else setWeekOffset(w => w + delta);
     }, [viewMode]);
 
-    const jumpToToday = useCallback(() => {
-        setWeekOffset(0);
-        setDayOffset(0);
-    }, []);
+    const jumpToToday = useCallback(() => { setWeekOffset(0); setDayOffset(0); }, []);
 
     if (loading && allTasks.length === 0) {
         return <div style={{ padding: '24px', color: theme.textMuted }}>Loading…</div>;
@@ -3264,39 +2986,71 @@ function PlannerApp() {
         return <div style={{ padding: '24px', color: '#c34' }}>✗ {error}</div>;
     }
 
+    const clearAffected = pendingClear
+        ? viewTasks.filter(t => t.isoDate && new Set(pendingClear.keys).has(t.isoDate))
+        : [];
+
     return (
         <div class="pl-root">
+            {migration && !migration.finished && (
+                <div class="pl-migrate">
+                    <div class="pl-migrate-text">
+                        <b>Older planner state found.</b>{' '}
+                        {migration.items.length
+                            ? `Migrating writes ${migration.items.length} task line${migration.items.length === 1 ? '' : 's'} (dates/progress the old board kept separately), `
+                            : 'Every task line already matches the old board, so no lines need changing. Migrating '}
+                        moves your settings onto the planner note and retires the two old state notes (archived and renamed, not deleted).
+                        {migration.orphans ? ` ${migration.orphans} old entr${migration.orphans === 1 ? 'y has' : 'ies have'} no task any more and will be dropped.` : ''}
+                        {migration.running && ` Working… ${migration.done}/${migration.items.length}`}
+                    </div>
+                    <div class="pl-migrate-actions">
+                        {migration.items.length > 0 && (
+                            <button class="pl-btn muted" disabled={migration.running}
+                                onClick={() => setMigration(m => ({ ...m, open: !m.open }))}>
+                                {migration.open ? 'Hide details' : 'Show details'}
+                            </button>
+                        )}
+                        <button class="pl-btn" disabled={migration.running} onClick={runMigration}>Migrate</button>
+                    </div>
+                    {migration.open && (
+                        <div class="pl-migrate-list">
+                            {migration.items.map(({ task, ch }) => (
+                                <div class="pl-migrate-row" key={task.id}>
+                                    <span class="pl-migrate-change">{describeChanges(ch)}</span>
+                                    <span class="pl-migrate-task">{task.kind} {task.text}</span>
+                                    <span class="pl-migrate-note">{task.isAttributeTask ? '📌 note label' : task.noteTitle}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            )}
+            {migration && migration.finished && (
+                <div class="pl-migrate">
+                    <div class="pl-migrate-text">
+                        Migration finished, but {migration.failed} line{migration.failed === 1 ? '' : 's'} couldn't be found
+                        (edited meanwhile?) — check those tasks' dates by hand. The browser console lists them.
+                    </div>
+                    <div class="pl-migrate-actions">
+                        <button class="pl-btn muted" onClick={() => setMigration(null)}>OK</button>
+                    </div>
+                </div>
+            )}
+
             <div class="pl-header">
                 <span style={{ fontSize: '18px', fontWeight: 700 }}>Planner</span>
-                <button
-                    class="pl-btn icon"
-                    onClick={() => moveDateRange(-1)}
-                    title={viewMode === VIEW_MODES.DAY ? 'Previous day' : 'Previous week'}
-                >‹</button>
-                <span style={{ fontSize: '16px', color: theme.textMuted, whiteSpace: 'nowrap' }}>
-                    {wkLabel}
-                </span>
-                <button
-                    class="pl-btn icon"
-                    onClick={() => moveDateRange(1)}
-                    title={viewMode === VIEW_MODES.DAY ? 'Next day' : 'Next week'}
-                >›</button>
+                <button class="pl-btn icon" onClick={() => moveDateRange(-1)}
+                    title={viewMode === VIEW_MODES.DAY ? 'Previous day' : 'Previous week'}>‹</button>
+                <span style={{ fontSize: '16px', color: theme.textMuted, whiteSpace: 'nowrap' }}>{wkLabel}</span>
+                <button class="pl-btn icon" onClick={() => moveDateRange(1)}
+                    title={viewMode === VIEW_MODES.DAY ? 'Next day' : 'Next week'}>›</button>
                 <div class="pl-view-toggle" title="Choose planner date columns">
-                    <button
-                        class={`pl-view-btn${viewMode === VIEW_MODES.WEEK ? ' active' : ''}`}
-                        onClick={() => setViewMode(VIEW_MODES.WEEK)}
-                        title="Show Monday to Sunday"
-                    >Week</button>
-                    <button
-                        class={`pl-view-btn${viewMode === VIEW_MODES.WORK ? ' active' : ''}`}
-                        onClick={() => setViewMode(VIEW_MODES.WORK)}
-                        title="Show Monday to Friday"
-                    >Work</button>
-                    <button
-                        class={`pl-view-btn${viewMode === VIEW_MODES.DAY ? ' active' : ''}`}
-                        onClick={() => setViewMode(VIEW_MODES.DAY)}
-                        title="Show one day"
-                    >Day</button>
+                    <button class={`pl-view-btn${viewMode === VIEW_MODES.WEEK ? ' active' : ''}`}
+                        onClick={() => setViewMode(VIEW_MODES.WEEK)} title="Show Monday to Sunday">Week</button>
+                    <button class={`pl-view-btn${viewMode === VIEW_MODES.WORK ? ' active' : ''}`}
+                        onClick={() => setViewMode(VIEW_MODES.WORK)} title="Show Monday to Friday">Work</button>
+                    <button class={`pl-view-btn${viewMode === VIEW_MODES.DAY ? ' active' : ''}`}
+                        onClick={() => setViewMode(VIEW_MODES.DAY)} title="Show one day">Day</button>
                 </div>
                 {!isCurrentRange && (
                     <button class="pl-btn muted" onClick={jumpToToday}>today</button>
@@ -3304,50 +3058,18 @@ function PlannerApp() {
                 <span style={{ fontSize: '14px', color: theme.textMuted, marginLeft: 'auto' }}>
                     {planned}/{total} planned
                 </span>
-                <button
-                    class="pl-btn muted"
-                    onClick={(e) => requestClearVisible(e, visibleKeys, clearScopeLabel)}
-                    title={`Clear this ${clearScopeLabel}`}
-                >↺</button>
-                <button
-                    class="pl-btn muted"
-                    onClick={reload}
-                    disabled={includeEmpty}
-                    title={includeEmpty
-                        ? 'Include mode is empty — add a subtree to scan'
-                        : 'Reload tasks'}
-                >⟳</button>
-                <button
-                    class={`pl-btn muted${showConfig ? ' active' : ''}`}
-                    onClick={() => setShowConfig(s => !s)}
-                    title="Configure scope (include/exclude subtrees)"
-                >
+                <button class="pl-btn muted" onClick={(e) => requestClearVisible(e, visibleKeys, clearScopeLabel)}
+                    title={`Clear this ${clearScopeLabel}`}>↺</button>
+                <button class="pl-btn muted" onClick={reload} disabled={includeEmpty}
+                    title={includeEmpty ? 'Include mode is empty — add a subtree to scan' : 'Reload tasks'}>⟳</button>
+                <button class={`pl-btn muted${showConfig ? ' active' : ''}`} onClick={() => setShowConfig(s => !s)}
+                    title="Configure scope (include/exclude subtrees)">
                     ⚙
                     {subtreeCount > 0 && (
-                        <span class="pl-badge">
-                            {config.mode === 'include' ? '+' : '−'}{subtreeCount}
-                        </span>
+                        <span class="pl-badge">{config.mode === 'include' ? '+' : '−'}{subtreeCount}</span>
                     )}
                 </button>
-                <button
-                    class="pl-btn muted pl-icon-btn"
-                    onClick={requestCompact}
-                    disabled={compacting}
-                    title="Tidy up: remove planner entries whose source task no longer exists (your notes and tasks are not touched)"
-                    aria-label="Compact planner state"
-                >
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none"
-                        stroke="currentColor" stroke-width="0.8"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="m 20.621623,2.0298933 -6.901428,6.901423 -0.884242,-0.884249 v -0.0213 l -0.0213,-0.0213 c -0.442115,-0.393937 -1.019032,-0.582649 -1.574381,-0.582649 -0.55535,0 -1.091829,0.207611 -1.5096857,0.625439 l -0.107826,0.08626 -0.345049,0.345089 -0.237212,0.19412 -6.297549,4.8957007 -0.603873,0.49603 7.440596,7.440602 0.4960357,-0.603876 4.87413,-6.254417 0.0213,0.0213 0.690146,-0.690143 h 0.0213 l 0.0213,-0.0213 c 0.787198,-0.886938 0.792591,-2.248348 -0.04313,-3.084072 l -0.948949,-0.9489397 6.901423,-6.901423 z m -9.381621,6.772016 c 0.212997,-0.0057 0.447514,0.06742 0.625437,0.215641 0.0081,0.0057 0.01322,0.01615 0.0213,0.0213 l 2.803703,2.8037017 c 0.258796,0.258796 0.283064,0.808763 0,1.164617 -0.01084,0.01328 -0.01084,0.02953 -0.0213,0.04314 l -0.215693,0.194122 -3.989885,-3.9898847 0.237212,-0.237212 c 0.132099,-0.132096 0.326214,-0.210255 0.539175,-0.215642 z m -1.8331947,1.3371547 4.0977227,4.09772 -4.0545867,5.176064 -0.992082,-0.992079 1.488121,-1.552815 -0.99208,-0.948951 -1.466552,1.531259 -0.905813,-0.905815 2.674304,-2.695869 -0.970513,-0.970518 -2.695872,2.674309 -1.358715,-1.35872 z" />
-                    </svg>
-                </button>
-                <FilterDropdown
-                    allTasks={allTasks}
-                    filters={filters}
-                    onChange={setFilters}
-                    overrides={colorOverrides}
-                />
+                <FilterDropdown allTasks={viewTasks} filters={filters} onChange={setFilters} overrides={colorOverrides} />
             </div>
 
             {contextMenu && (
@@ -3362,97 +3084,57 @@ function PlannerApp() {
                     <div class="pl-context-title" title={contextMenu.task.text}>Move task</div>
                     <button class="pl-context-item" onClick={() => moveTaskFromMenu(contextMenu.task, relativeIsoDate(0))}>Today</button>
                     <button class="pl-context-item" onClick={() => moveTaskFromMenu(contextMenu.task, relativeIsoDate(1))}>Tomorrow</button>
-                    <button class="pl-context-item" onClick={() => moveTaskFromMenu(contextMenu.task, relativeIsoDate(7))}>+1 week</button>
+                    <button class="pl-context-item" onClick={() => moveTaskFromMenu(contextMenu.task, relativeIsoDate(7, contextMenu.task.isoDate && contextMenu.task.isoDate > todayIso ? contextMenu.task.isoDate : null))}>+1 week</button>
                     <div class="pl-context-sep" />
                     <input
                         class="pl-context-date"
                         type="date"
-                        value={plannerData[contextMenu.task.id] || toLocalIsoDate(todayBase())}
+                        value={contextMenu.task.isoDate || toLocalIsoDate(todayBase())}
                         title="Pick a date"
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => e.target.value && moveTaskFromMenu(contextMenu.task, e.target.value)}
                     />
                     <div class="pl-context-sep" />
                     <button class="pl-context-item" onClick={() => moveTaskFromMenu(contextMenu.task, null)}>Backlog</button>
+                    <div class="pl-context-sep" />
+                    <div class="pl-context-title">Priority</div>
+                    <div class="pl-context-prio">
+                        {[1, 2, 3].map(p => (
+                            <button key={p}
+                                class={`pl-prio-btn pl-prio-${p}${contextMenu.task.priority === p ? ' active' : ''}`}
+                                title={describeToken(`!${p}`)}
+                                onClick={() => setPriority(contextMenu.task, p)}>!{p}</button>
+                        ))}
+                        <button class={`pl-prio-btn none${!contextMenu.task.priority ? ' active' : ''}`}
+                            title="No priority" onClick={() => setPriority(contextMenu.task, null)}>none</button>
+                    </div>
                 </div>
             )}
 
             {pendingClear && (
-                <div
-                    class="pl-confirm-overlay"
-                    onClick={cancelClearVisible}
-                    onMouseDown={(e) => e.stopPropagation()}
-                >
+                <div class="pl-confirm-overlay" onClick={cancelClearVisible} onMouseDown={(e) => e.stopPropagation()}>
                     <div class="pl-confirm-dialog" onClick={(e) => e.stopPropagation()}>
                         <div class="pl-confirm-title">Clear this {pendingClear.scopeLabel}?</div>
                         <div class="pl-confirm-body">
-                            {(() => {
-                                const keys = new Set(pendingClear.keys);
-                                const affected = allTasks.filter(t => keys.has(plannerData[t.id]));
-                                const lines = affected.filter(t => !t.isAttributeTask && /(^|\s)@\S/.test(t.text)).length;
-                                return affected.length
-                                    ? `Moves ${affected.length} task${affected.length === 1 ? '' : 's'} back to the Backlog`
-                                      + (lines ? ` and removes the @date from ${lines} task line${lines === 1 ? '' : 's'} in your notes.` : '.')
-                                      + ' Nothing is deleted.'
-                                    : 'Nothing is scheduled on these days.';
-                            })()}
+                            {clearAffected.length
+                                ? `Moves ${clearAffected.length} task${clearAffected.length === 1 ? '' : 's'} back to the Backlog by removing ${clearAffected.length === 1 ? 'its' : 'their'} @date from your notes. Nothing is deleted.`
+                                : 'Nothing is scheduled on these days.'}
                         </div>
                         <div class="pl-confirm-actions">
                             <button class="pl-btn muted" onClick={cancelClearVisible}>Cancel</button>
-                            <button class="pl-btn danger" onClick={confirmClearVisible}>Clear</button>
+                            <button class="pl-btn danger" onClick={confirmClearVisible} disabled={!clearAffected.length}>Clear</button>
                         </div>
                     </div>
                 </div>
             )}
 
-            {pendingCompact && (
-                <div
-                    class="pl-confirm-overlay"
-                    onClick={cancelCompact}
-                    onMouseDown={(e) => e.stopPropagation()}
-                >
-                    <div class="pl-confirm-dialog" onClick={(e) => e.stopPropagation()}>
-                        {pendingCompact.removed > 0 ? (
-                            <>
-                                <div class="pl-confirm-title">
-                                    Remove {pendingCompact.removed} orphaned {pendingCompact.removed === 1 ? 'entry' : 'entries'}?
-                                </div>
-                                <div class="pl-confirm-body">
-                                    These are planner entries whose source task no longer exists (line deleted or edited). Tasks in protected or unreadable notes are kept. Source notes are not changed.
-                                </div>
-                                <div class="pl-confirm-actions">
-                                    <button class="pl-btn muted" onClick={cancelCompact}>Cancel</button>
-                                    <button class="pl-btn danger" onClick={confirmCompact}>Remove</button>
-                                </div>
-                            </>
-                        ) : (
-                            <>
-                                <div class="pl-confirm-title">Nothing to compact</div>
-                                <div class="pl-confirm-body">No orphaned entries were found.</div>
-                                <div class="pl-confirm-actions">
-                                    <button class="pl-btn muted" onClick={cancelCompact}>Close</button>
-                                </div>
-                            </>
-                        )}
-                    </div>
-                </div>
-            )}
-
-            {showConfig && (
-                <ConfigPanel
-                    config={config}
-                    onChange={setConfig}
-                />
-            )}
+            {showConfig && <ConfigPanel config={config} onChange={setConfig} />}
 
             <CapturePanel onCapture={capture} working={capturing} />
 
             <div class="pl-board">
                 {allCols.map(col => {
-                    const tasks = col.isBacklog
-                        ? backlog
-                        : getDayTasks(filteredTasks, plannerData, col.key);
-
+                    const tasks = col.isBacklog ? backlog : getDayTasks(filteredTasks, col.key);
                     let widthStyle;
                     if (col.isBacklog) {
                         widthStyle = mobile
@@ -3463,9 +3145,7 @@ function PlannerApp() {
                             ? { width: '130px', flex: '0 0 auto' }
                             : { flex: '1 1 0', minWidth: viewMode === VIEW_MODES.DAY ? '260px' : '120px' };
                     }
-
                     const marker = insertMarker.col === col.key ? insertMarker.beforeId : null;
-
                     return (
                         <Column
                             key={col.key}
@@ -3475,7 +3155,6 @@ function PlannerApp() {
                             isResizing={col.isBacklog && isResizing}
                             widthStyle={widthStyle}
                             overrides={colorOverrides}
-                            progressMap={plannerData._progress}
                             closingIds={closingIds}
                             insertMarkerBeforeId={marker}
                             onCardClick={onCardClick}
