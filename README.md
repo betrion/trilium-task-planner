@@ -83,6 +83,16 @@ hand, through sync or through the API is always reflected on the board.
 
 ## Install
 
+### From a release (easiest)
+
+Download `trilium-task-planner-X.Y.Z.zip` from [Releases](../../releases). In Trilium, right-click the note you want it under → **Import into note** → pick the zip. It creates a ready-wired *Task Planner* subtree (planner render note, planner.jsx, highlighter JS and CSS).
+
+With *Safe import* on (the default), two attributes arrive disabled: rename `~disabled:renderNote` → `~renderNote` on *Weekly Planner* and `#disabled:run` → `#run` on *Task highlighter*. Or untick *Safe import* when importing. Then press Ctrl+R.
+
+To upgrade, don't import a second copy (two highlighters would both run). Paste the new files over your existing code notes.
+
+### By hand
+
 1. **Planner.** Create a JSX code note containing `planner/planner.jsx`. Create a Render note with a relation `~renderNote` pointing to it. Open the Render note. The planner marks its code note `#taskPlanner`; settings are stored there as labels (see below).
 2. **Highlighter.**
    - Create a JS frontend code note with `highlighter/task-highlighter.js` and add the label `#run=frontendStartup`.
@@ -110,6 +120,10 @@ All on the planner's JSX code note (`#taskPlanner`):
 - Whole-note tasks (`#todo` / `#email`) keep their tokens in the label value, since their text is the note title and a drag should not rename notes.
 - A task line is only rewritten if it still matches what the board read. If it changed in the meantime, the board resyncs instead of guessing.
 - Tested with TriliumNext 0.10x on desktop (Electron) and in the browser. The CSS Highlight API needs a Chromium-based or recent Firefox engine.
+
+## Releases
+
+Pushing a tag `v*` runs `.github/workflows/release.yml`: `build/package.py` builds the import zip in Trilium's own export format (`!!!meta.json`, format 2), checks it, and attaches it to a GitHub release. Pushes to `main` build the same zip as a workflow artifact. Build it locally with `python3 build/package.py v1.2.3` (output in `dist/`).
 
 ## License
 

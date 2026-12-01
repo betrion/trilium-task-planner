@@ -1,0 +1,69 @@
+name: Release
+
+# Push a tag like v1.2.0 to publish a GitHub release with an importable
+# Trilium zip. Every push to main also builds the zip as a workflow artifact,
+# so packaging problems show up before tagging.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Trilium import zip
+        id: pkg
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="$GITHUB_REF_NAME"; else VERSION="dev-${GITHUB_SHA::7}"; fi
+          ZIP=$(python3 build/package.py "$VERSION")
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          unzip -l "$ZIP"
+
+      - name: Check the zip is well-formed
+        run: |
+          python3 - "${{ steps.pkg.outputs.zip }}" <<'EOF'
+          import json, sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          names = set(z.namelist())
+          meta = json.loads(z.read("!!!meta.json"))
+          assert meta["formatVersion"] == 2
+          def walk(f, prefix):
+              if "dataFileName" in f:
+                  assert prefix + f["dataFileName"] in names, f["dataFileName"]
+              if f.get("children"):
+                  assert prefix + f["dirFileName"] + "/" in names, f["dirFileName"]
+                  for c in f["children"]:
+                      walk(c, prefix + f["dirFileName"] + "/")
+          for f in meta["files"]:
+              walk(f, "")
+          print("ok")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trilium-task-planner
+          path: ${{ steps.pkg.outputs.zip }}
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pkg.outputs.zip }}
+          generate_release_notes: true
+          body: |
+            **Install:** download the `trilium-task-planner-*.zip` below and in Trilium right-click a note → **Import into note** → pick the zip.
+            Leave *Safe import* on and afterwards rename `~disabled:renderNote` → `~renderNote` (on *Weekly Planner*) and `#disabled:run` → `#run` (on *Task highlighter*), or untick *Safe import*. Then Ctrl+R.
+
+            **Upgrading:** don't import a second copy. Paste the new `planner.jsx`, `task-highlighter.js` and `.css` over your existing code notes (they're in the zip and in the source archive).
