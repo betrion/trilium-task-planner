@@ -14,6 +14,20 @@ Write tasks as plain lines anywhere in your notes, such as `TODO reply to Alex @
 > no state of its own (everything is written into the task lines), and an in-note highlighter has been added. It is **not** intended
 > as a pull request upstream. For the original, use Paulo's repository. See [CHANGES.md](CHANGES.md) for what was changed.
 
+![Weekly board](docs/screenshots/board.png)
+
+*The weekly board. Backlog lists overdue tasks first, then unplanned ones. Badges show priority (`!1`, `!2`), recurrence (↻) and a progress bar along the card's bottom edge. (All tasks in these screenshots are made up.)*
+
+| In-note highlighter | Reschedule from a date |
+| --- | --- |
+| ![Highlighted task lines](docs/screenshots/note.png) | ![Date menu](docs/screenshots/date-menu.png) |
+| Prefix chips; `@date` in red (overdue), orange (today) or blue (later); `!n`, `[n%]` and `~interval` tokens; hover tooltips. DONE and CANCELLED lines carry a close stamp. | Click any `@date` to move it. The line is rewritten and the board follows within a second. |
+
+| Change a task's kind | Card menu | Toolbar count |
+| --- | --- | --- |
+| ![Kind menu](docs/screenshots/kind-menu.png) | ![Card context menu](docs/screenshots/menu.png) | ![Toolbar count](docs/screenshots/toolbar-count.png) |
+| Click the prefix word, in edit or read-only mode. | Right-click a card to move it or set its priority. | Today and overdue counts on the launcher. |
+
 ## What's in here
 
 | Path | What it is | Trilium note setup |
