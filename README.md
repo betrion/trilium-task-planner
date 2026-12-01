@@ -2,16 +2,16 @@
 
 A weekly task board and in-note task tools for [Trilium Notes](https://triliumnotes.org/) (TriliumNext).
 
-Write tasks as plain lines anywhere in your notes, such as `TODO reply to Alex @tomorrow #work`. The planner collects them into a Backlog plus day columns. The highlighter turns those lines into clickable, colour-coded tasks inside the notes themselves.
+Write tasks as plain lines anywhere in your notes, such as `TODO reply to Alex @tomorrow !1 #work`. The planner collects them into a Backlog plus day columns. The highlighter turns those lines into clickable, colour-coded tasks inside the notes themselves.
 
 > **Credits.** This project is derived from the **Trilium weekly task planner by [Paulo van Breugel](https://github.com/ecodiv)**
 > ([ecodiv/Trilium_scripts](https://github.com/ecodiv/Trilium_scripts), GPL-3.0). His planner builds on the
 > [weekly planner](https://github.com/orgs/TriliumNext/discussions/9676) by [ricolandia](https://github.com/ricolandia),
 > which was inspired by the [Task-hub](https://github.com/ZangXincz/TriliumNext-Task-Hub) by [ZangXincz](https://github.com/ZangXincz).
-> The board layout, the drag-to-schedule model, the JSON state note and the task syntax all come from that work.
+> The board layout, drag & drop and the basic task syntax come from that work.
 >
-> This repository started from Paulo's git history. It has since diverged into a separate project: the planner's
-> scheduling model now writes back to the notes, and an in-note highlighter has been added. It is **not** intended
+> This repository started from Paulo's git history. It has since diverged into a separate project: the planner keeps
+> no state of its own (everything is written into the task lines), and an in-note highlighter has been added. It is **not** intended
 > as a pull request upstream. For the original, use Paulo's repository. See [CHANGES.md](CHANGES.md) for what was changed.
 
 ## What's in here
@@ -26,26 +26,36 @@ Write tasks as plain lines anywhere in your notes, such as `TODO reply to Alex @
 
 ```
 Syntax reference (not tasks):
-PREFIX text @date #tag ~interval
+PREFIX text @date !priority [progress%] #tag ~interval
 ```
 
 - **Kinds:** `TODO`, `CHECK`, `DEFER`, `IDEA`, `TOREAD` and `EMAIL` are open tasks. `DONE` and `CANCELLED` are closed tasks.
 - **Placement:** the prefix must start a paragraph or list item, followed by a space. Put one task per paragraph.
-- **`@date`:** `@today`, `@tomorrow`, `@mon` … `@sun`, or `@2026-12-04`.
+- **`@date`:** `@today`, `@tomorrow`, `@mon` … `@sun`, or `@2026-12-04`. Typed in edit mode, the relative forms turn into an ISO date when you press space.
+- **`!1` / `!2` / `!3`:** priority (1 = highest). Sorts cards within a day; no priority sorts last.
+- **`[40%]`:** progress. Only written when you use the progress control on a card.
 - **`#tags`** feed the planner's filter. A **`~7d` / `~2w`** token makes a task recurring.
 - **Closed lines** are greyed out. CANCELLED lines are also struck through. Both get a close stamp: `✓ 2026-11-30` for DONE, `✕ 2026-11-30` for CANCELLED.
-- **Whole notes** can be tasks too: label a note `#todo` or `#email`.
+- **Whole notes** can be tasks too: label a note `#todo` or `#email`. The same tokens go in the label value, e.g. `#todo=2026-12-04 !1`.
+
+**The text is the only source of truth.** The planner stores nothing about tasks anywhere else, so editing a line by
+hand, through sync or through the API is always reflected on the board.
 
 ## Features
 
 ### Planner (board)
-- Week / work-week / day views, Backlog with overdue markers, drag & drop, right-click "move to", progress bar, filters, recurrence, quick capture.
+- Week / work-week / day views, Backlog (overdue first, then unplanned), drag & drop, right-click menu (move, priority), progress, filters, recurrence, quick capture.
 - **Real time.** The board updates by itself when tasks change anywhere: in this window, another window, through sync,
   from the highlighter or over the API. You don't need to press ⟳.
 - **Clicking a card** opens its note in one side pane, reused across clicks. The task's line is scrolled into view and
   briefly flashes.
 - **✓ marks done, ✕ cancels.** The ✕ needs two clicks within 3 s. Both rewrite the source line: DONE becomes grey, CANCELLED becomes grey and struck through, and each adds a close-date stamp.
-- **Moving a card rewrites its `@date` in the note.** This applies to drag & drop, the right-click menu and dismissing an overdue badge. Dragging to Backlog removes the date. Because task ids embed the text, the planner re-keys its state, so order and progress carry over.
+- **Moving a card rewrites its tokens in the note.** Dropping it on a day sets `@date`; dropping it on Backlog removes it.
+  Where it lands in the column sets its priority: top → `!1`, under a card → that card's priority. The right-click menu,
+  dismissing an overdue badge and the progress control write the same way.
+- **✓ on a recurring task** moves its `@date` to the next occurrence and clears its progress.
+- **"Clear this week"** sends every task on the visible days back to the Backlog by removing their `@date`, after a
+  confirmation that says how many lines will change.
 
 ### Highlighter (inside notes)
 - **Coloured task prefixes.** In read mode the prefix becomes a coloured chip. In edit mode the line gets a coloured left border.
@@ -53,24 +63,38 @@ PREFIX text @date #tag ~interval
   - In **edit mode** the change goes through the editor and Ctrl+Z undoes it.
   - In **read-only mode** the saved note is rewritten. The line is found by position and its text is checked first.
 - **Coloured `@date` tokens** (red = overdue, orange = today, blue = later). Click one to reschedule: Today, Tomorrow, the next weekdays, +1 week, a date picker, or remove the date. The coloring uses the CSS Highlight API, so the editor's DOM is never touched.
-- **Planner state stays in step.** Every kind or date change updates the planner's `#plannerdata` too. A schedule survives a TODO → CHECK switch, and closed tasks leave no stale entries.
+- **Coloured `!n`, `[n%]` and `~interval` tokens**, and **hover tooltips** on all tokens in both modes
+  ("Priority 1 (highest)", "40% complete", "Repeats every week", "Due Fri 4 Dec · tomorrow").
 - **Toolbar count.** The Weekly Planner launcher shows `N today` and, when anything is late, a red `M overdue`. It uses the same rules as the board.
 
 ## Install
 
-1. **Planner.** Create a JSX code note containing `planner/planner.jsx`. Create a Render note with a relation `~renderNote` pointing to it. Open the Render note: the `#plannerdata` and `#plannerConfig` notes are created automatically on first load.
+1. **Planner.** Create a JSX code note containing `planner/planner.jsx`. Create a Render note with a relation `~renderNote` pointing to it. Open the Render note. The planner marks its code note `#taskPlanner`; settings are stored there as labels (see below).
 2. **Highlighter.**
    - Create a JS frontend code note with `highlighter/task-highlighter.js` and add the label `#run=frontendStartup`.
    - Create a CSS code note with `highlighter/task-highlighter.css` and add the label `#appCss`.
    - Reload the frontend (Ctrl+R).
 3. **Optional toolbar count.** Add a launcher to the launch bar that opens the planner's Render note, and give it the icon `bx bx-task`. The highlighter finds the launcher by that icon; change `LAUNCHER_ICON` in the script to use another icon.
 
+**Upgrading from a version with a `#plannerdata` state note:** the planner shows a banner with a preview of what it
+will write. Migrate puts the stored dates into the task lines, moves the settings, and archives the old notes as
+"(retired)". Nothing is deleted.
+
 Desktop apps that sync with a server need to sync before Ctrl+R picks up script changes.
+
+## Settings
+
+All on the planner's JSX code note (`#taskPlanner`):
+
+- `#plannerScopeMode=exclude|include` plus `~plannerScope` relations to the subtrees to skip or scan. The ⚙ button edits these.
+- `#wp_*` labels override colours and sizes, e.g. `#wp_color_done_text`, `#wp_backlog_width`, `#wp_scan_archived`.
+- View mode, filters and Backlog width are remembered per device (localStorage).
 
 ## Notes and limits
 
 - The close colour `#cfcfcf` is written into note HTML. Keep `DONE_COLOR` in the highlighter in sync with the planner's `#wp_color_done_text` label if you change it.
-- Whole-note tasks (`#todo` / `#email`) keep their schedule only in `#plannerdata`. Their text is the note title, and a drag should not rename notes.
+- Whole-note tasks (`#todo` / `#email`) keep their tokens in the label value, since their text is the note title and a drag should not rename notes.
+- A task line is only rewritten if it still matches what the board read. If it changed in the meantime, the board resyncs instead of guessing.
 - Tested with TriliumNext 0.10x on desktop (Electron) and in the browser. The CSS Highlight API needs a Chromium-based or recent Firefox engine.
 
 ## License

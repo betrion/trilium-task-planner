@@ -80,3 +80,38 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
   Backlog and removes the @date from M task lines in your notes"). All lines are rewritten first and `#plannerdata` is
   cleaned once at the end, so a real-time re-fetch in between can't re-pin a line from its old date.
   Verified in the browser on a throwaway week (Jan 2027).
+
+## 2026-12-01 (later) — betrion: text is the only source of truth
+
+The `#plannerdata` state note and the `#plannerConfig` note are gone. Everything the planner knows about a task now
+lives in the task's own line:
+
+    TODO reply to Alex @2026-12-04 !1 [40%] #work ~1w
+
+### planner/planner.jsx
+- **Priority tokens `!1` / `!2` / `!3`** replace the stored column order. Cards in a column are sorted by priority
+  (none last), then kind, then note, then text. Dragging a card sets its priority from where it lands: top of a column → `!1`,
+  under a card → that card's priority, end of a column → the last card's priority. The right-click menu has a
+  Priority row.
+- **Progress token `[n%]`**, written only when the progress control is used (click cycles 25 → 50 → 75 → 0 %, 0 removes it).
+- Moving a card, setting priority or progress, completing a recurring task (next date, progress cleared), dismissing an
+  overdue badge and "Clear this week" all rewrite these tokens in the line (`rewriteTaskTokens`). A line that changed
+  underneath is never guessed at: the board resyncs instead. Whole-note tasks keep the same tokens in the label value
+  (`#todo=2026-12-04 !1 1w`).
+- Moves show at once (optimistic) and are confirmed by re-reading the note.
+- **Settings move to the planner's code note**, which is marked `#taskPlanner`: theme `#wp_*` labels,
+  `#plannerScopeMode` and `~plannerScope` relations. View mode, filters and Backlog width are per-device (localStorage).
+- **One-time migration.** If an old `#plannerdata` / `#plannerConfig` note is found, a banner shows exactly which
+  lines would get a date written into them and which stale entries would be dropped. Migrate writes the dates, copies
+  the settings and scope, and archives the two old notes as "(retired)" (not deleted).
+- Removed: the "compact" button, state re-keying and the state-note adoption logic.
+- Real time also picks up newly created, moved and deleted notes (they only appear as branch changes in Trilium's
+  event); in a narrowed scope they trigger a full rescan.
+
+### highlighter/
+- No more `#plannerdata` synchronisation; kind and date changes only edit the line.
+- `!1`–`!3`, `[n%]` and `~interval` tokens are coloured, alongside `@date`.
+- **Hover tooltips** in read and edit mode: "Priority 1 (highest)", "40% complete", "Repeats every week",
+  "Due Fri 4 Dec · overdue by 3 days — click to reschedule", and so on.
+- Typing `@today`, `@tomorrow` or `@mon` … `@sun` followed by a space in edit mode converts it to an ISO date.
+- The toolbar count takes its scope from the `#taskPlanner` note and also refreshes on created or deleted notes.
