@@ -1735,7 +1735,14 @@ function readLoadResults(lr) {
         attrs = rows.some(a => a && (ATTRIBUTE_TASK_LABELS.includes(a.name) || a.name === 'archived'));
         rows.forEach(a => a && a.noteId && ids.add(a.noteId));
     } catch (_) {}
-    return { ids, attrs };
+    /* New, moved or deleted notes only show up as branch rows (getNoteIds()
+       stays empty for a freshly created note). */
+    let tree = false;
+    try {
+        const rows = lr.getBranchRows ? lr.getBranchRows() : [];
+        rows.forEach(b => { if (b && b.noteId) { ids.add(b.noteId); tree = true; } });
+    } catch (_) {}
+    return { ids, attrs, tree };
 }
 
 /* After opening a task's note in a split, scroll its line into view and
@@ -2518,35 +2525,39 @@ function PlannerApp() {
        highlighter, Claude via API) without pressing ⟳:
          - a changed note that has cards, or any note when the whole tree is
            in scope → re-fetch just that note
-         - a changed note outside a narrowed scope, a #todo/#email/#archived
-           label change, or a large burst → one full rescan
+         - a changed note outside a narrowed scope, a created/moved/deleted
+           note in a narrowed scope, a #todo/#email/#archived label change,
+           or a large burst → one full rescan
        Changes are batched for 400 ms. */
     const rtRef = useRef({});
     rtRef.current = { reload, reloadNote, config, systemNoteIds };
     useEffect(() => {
-        const pendingIds = { ids: new Set(), attrs: false, timer: null };
+        const pendingIds = { ids: new Set(), attrs: false, tree: false, timer: null };
         const flush = async () => {
             const { reload, reloadNote, config, systemNoteIds } = rtRef.current;
             const ids = [...pendingIds.ids];
             const attrs = pendingIds.attrs;
+            const tree = pendingIds.tree;
             pendingIds.ids.clear();
             pendingIds.attrs = false;
+            pendingIds.tree = false;
             const skip = new Set(systemNoteIds || []);
             const noteIds = ids.filter(id => !skip.has(id));
             if (!noteIds.length && !attrs) return;
             const wholeTree = config.mode !== 'include' && !(config.subtrees || []).length;
             const onBoard = new Set(allTasksRef.current.map(t => t.noteId));
-            if (attrs || noteIds.length > 15 || (!wholeTree && noteIds.some(id => !onBoard.has(id)))) {
+            if (attrs || noteIds.length > 15 || (!wholeTree && (tree || noteIds.some(id => !onBoard.has(id))))) {
                 await reload();
                 return;
             }
             for (const id of noteIds) await reloadNote(id);
         };
         const unsubscribe = onEntitiesReloaded((lr) => {
-            const { ids, attrs } = readLoadResults(lr);
+            const { ids, attrs, tree } = readLoadResults(lr);
             if (!ids.size && !attrs) return;
             ids.forEach(id => pendingIds.ids.add(id));
             pendingIds.attrs = pendingIds.attrs || attrs;
+            pendingIds.tree = pendingIds.tree || tree;
             clearTimeout(pendingIds.timer);
             pendingIds.timer = setTimeout(flush, 400);
         });

@@ -881,6 +881,7 @@ setTimeout(checkAreas, 200);
         try { changed = (lr.getNoteIds ? lr.getNoteIds() : []).length > 0; } catch (_) {}
         try { changed = changed || (Array.isArray(lr.contentNoteIdToComponentId) && lr.contentNoteIdToComponentId.length > 0); } catch (_) {}
         try { changed = changed || (lr.getAttributeRows ? lr.getAttributeRows() : []).length > 0; } catch (_) {}
+        try { changed = changed || (lr.getBranchRows ? lr.getBranchRows() : []).length > 0; } catch (_) {}
         if (changed) scheduleCountRefresh(2000);
     });
 })();
