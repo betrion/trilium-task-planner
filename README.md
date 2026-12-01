@@ -40,6 +40,10 @@ PREFIX text @date #tag ~interval
 
 ### Planner (board)
 - Week / work-week / day views, Backlog with overdue markers, drag & drop, right-click "move to", progress bar, filters, recurrence, quick capture.
+- **Real time.** The board updates by itself when tasks change anywhere: in this window, another window, through sync,
+  from the highlighter or over the API. You don't need to press ⟳.
+- **Clicking a card** opens its note in one side pane, reused across clicks. The task's line is scrolled into view and
+  briefly flashes.
 - **✓ marks done, ✕ cancels.** The ✕ needs two clicks within 3 s. Both rewrite the source line: DONE becomes grey, CANCELLED becomes grey and struck through, and each adds a close-date stamp.
 - **Moving a card rewrites its `@date` in the note.** This applies to drag & drop, the right-click menu and dismissing an overdue badge. Dragging to Backlog removes the date. Because task ids embed the text, the planner re-keys its state, so order and progress carry over.
 
@@ -66,7 +70,6 @@ Desktop apps that sync with a server need to sync before Ctrl+R picks up script 
 ## Notes and limits
 
 - The close colour `#cfcfcf` is written into note HTML. Keep `DONE_COLOR` in the highlighter in sync with the planner's `#wp_color_done_text` label if you change it.
-- If the planner is open in a tab while you change tasks from the highlighter, click ⟳ in the planner. Otherwise its next save can overwrite the change.
 - Whole-note tasks (`#todo` / `#email`) keep their schedule only in `#plannerdata`. Their text is the note title, and a drag should not rename notes.
 - Tested with TriliumNext 0.10x on desktop (Electron) and in the browser. The CSS Highlight API needs a Chromium-based or recent Firefox engine.
 

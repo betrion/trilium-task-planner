@@ -54,3 +54,23 @@ The planner here is based on an earlier upstream version of `weeklyplanner/plann
 - Clicking a card used to open a new split pane every time. Now the first click opens a split, and later clicks point
   that same split at the new note, as long as it's still open and in the planner's tab. If it was closed, a fresh one
   opens. Ctrl/Cmd/Shift/middle-click still opens a new tab.
+
+## 2026-12-01 — betrion
+
+### planner/planner.jsx
+- **Real time.** The board listens to Trilium's `entitiesReloaded` event, so changes from this window, other windows,
+  sync, the highlighter or the API show up without pressing ⟳.
+  - A changed note that already has cards is re-fetched on its own, as is any changed note when the whole tree is in scope.
+  - A changed note outside a narrowed scope, a `#todo`/`#email`/`#archived` label change, or a burst of more than 15 notes
+    triggers one full rescan.
+  - When something else writes to the `#plannerdata` note (for example the highlighter), the board takes that state on
+    instead of overwriting it later. The board's own recent saves are recognised and ignored.
+  - Changes are batched for 400 ms.
+- **Flash the task line.** After a card opens its note in the side pane, the task's line is scrolled into view and
+  outlined with a brief orange glow. The glow is a fixed overlay, so the note and the editor are never modified.
+- A background re-fetch that adds or removes cards also counts as the cards shifting, so card clicks wait for real mouse
+  movement (see the pointer guard above).
+
+### highlighter/task-highlighter.js
+- The toolbar count refreshes about 2 s after any note or attribute change, using the same event hook. Clearing overdue
+  tasks in the planner, or changing tasks anywhere else, updates the badge.

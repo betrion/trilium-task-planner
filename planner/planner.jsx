@@ -1451,6 +1451,15 @@ body.pl-resizing * { cursor:col-resize !important; }
 .pl-task-cancel-btn.working { opacity:1; background:${theme.bgHover}; cursor:wait; }
 /* Being closed (✓/✕): keep the slot, fade out, swallow further clicks. */
 .pl-task.closing { opacity:.35; pointer-events:none; transition:opacity .15s; }
+/* Glow over the task line in the opened note (see flashTaskLine). */
+.pl-line-flash {
+    position:fixed; z-index:9999; pointer-events:none; border-radius:6px;
+    background:rgba(237,122,42,.28); box-shadow:0 0 0 2px rgba(237,122,42,.85);
+    animation:pl-line-flash 1.9s ease-out forwards;
+}
+@keyframes pl-line-flash {
+    0% { opacity:0; } 10% { opacity:1; } 35% { opacity:.55; } 50% { opacity:1; } 100% { opacity:0; }
+}
 .pl-task-done-btn:hover {
     background:${theme.colorDoneBtn}; border-color:${theme.colorDoneBtn}; color:#fff;
 }
@@ -1716,6 +1725,80 @@ function renderTaskText(text) {
     }
     if (last < text.length) parts.push(text.slice(last));
     return parts;
+}
+
+/* Subscribe to Trilium's "entitiesReloaded" event — fired in every client
+   whenever notes/attributes change (local edits, other windows, sync, API).
+   The registry lives on appContext and is shared with the in-note highlighter,
+   so triggerEvent is wrapped once no matter how many scripts subscribe.
+   Returns an unsubscribe function. */
+function onEntitiesReloaded(cb) {
+    const ac = window.glob && window.glob.appContext;
+    if (!ac || typeof ac.triggerEvent !== 'function') return () => {};
+    if (!ac.__taskPlannerListeners) {
+        ac.__taskPlannerListeners = new Set();
+        const orig = ac.triggerEvent.bind(ac);
+        ac.triggerEvent = function (name, data) {
+            const r = orig(name, data);
+            if (name === 'entitiesReloaded' && data && data.loadResults) {
+                for (const l of ac.__taskPlannerListeners) {
+                    try { l(data.loadResults); } catch (e) { console.error('entitiesReloaded listener:', e); }
+                }
+            }
+            return r;
+        };
+    }
+    ac.__taskPlannerListeners.add(cb);
+    return () => ac.__taskPlannerListeners.delete(cb);
+}
+
+/* Changed note ids + whether a task-relevant label changed, from LoadResults. */
+function readLoadResults(lr) {
+    const ids = new Set();
+    try { for (const id of (lr.getNoteIds ? lr.getNoteIds() : [])) ids.add(id); } catch (_) {}
+    try {
+        const c = lr.contentNoteIdToComponentId;
+        if (Array.isArray(c)) c.forEach(x => x && x.noteId && ids.add(x.noteId));
+    } catch (_) {}
+    let attrs = false;
+    try {
+        const rows = lr.getAttributeRows ? lr.getAttributeRows() : [];
+        attrs = rows.some(a => a && (ATTRIBUTE_TASK_LABELS.includes(a.name) || a.name === 'archived'));
+        rows.forEach(a => a && a.noteId && ids.add(a.noteId));
+    } catch (_) {}
+    return { ids, attrs };
+}
+
+/* After opening a task's note in a split, scroll its line into view and
+   flash a glow over it. The glow is a fixed overlay on <body>, so the note's
+   own DOM (and the editor) is never touched. Waits up to ~4 s for the note to
+   render; silently gives up if the line can't be found. */
+async function flashTaskLine(ntxId, task) {
+    const squash = s => (s || '').replace(/\s+/g, '');
+    const want = squash(task.kind + task.text).slice(0, 40);
+    for (let i = 0; i < 40; i++) {
+        const pane = ntxId && (document.querySelector(`.note-split[data-ntx-id="${ntxId}"]`)
+            || document.querySelector(`[data-ntx-id="${ntxId}"]`));
+        const scope = pane || document;
+        const hit = [...scope.querySelectorAll('.ck-content p, .ck-content li')]
+            .find(el => el.getBoundingClientRect().width > 0 && squash(el.textContent).startsWith(want));
+        if (hit) {
+            hit.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            await new Promise(r => setTimeout(r, 450));
+            const r = hit.getBoundingClientRect();
+            const glow = document.createElement('div');
+            glow.className = 'pl-line-flash';
+            Object.assign(glow.style, {
+                left: `${r.left - 6}px`, top: `${r.top - 3}px`,
+                width: `${r.width + 12}px`, height: `${r.height + 6}px`,
+            });
+            document.body.appendChild(glow);
+            setTimeout(() => glow.remove(), 2000);
+            return true;
+        }
+        await new Promise(r => setTimeout(r, 100));
+    }
+    return false;
 }
 
 let lastDoneClickAt = 0;   // shared across cards: see handleDone
@@ -2388,8 +2471,15 @@ function PlannerApp() {
     /* Persist plannerData on change (skipping initial load).
        Each persist effect has its own skip-on-mount flag. */
     const skipFirstSave = useRef(true);
+    // Real time: the last few JSON states we wrote to #plannerdata (events for
+    // our own saves can arrive late and out of order — never adopt those), and
+    // a one-shot flag to not write back state we just adopted from elsewhere.
+    const lastSavedStateRef = useRef([]);
+    const skipNextSaveRef = useRef(false);
     useEffect(() => {
         if (skipFirstSave.current) { skipFirstSave.current = false; return; }
+        if (skipNextSaveRef.current) { skipNextSaveRef.current = false; return; }
+        lastSavedStateRef.current = [...lastSavedStateRef.current.slice(-9), JSON.stringify(plannerData)];
         savePlannerData(plannerData).catch(err => console.error('save:', err));
     }, [plannerData]);
 
@@ -2496,6 +2586,9 @@ function PlannerApp() {
     const reloadNote = useCallback(async (noteId) => {
         try {
             const fresh = await fetchTasksForNote(noteId, { scanArchived });
+            const before = allTasksRef.current.filter(t => t.noteId === noteId).map(t => t.id).sort().join('|');
+            const after = fresh.map(t => t.id).sort().join('|');
+            if (before !== after) unsettlePointer();   // cards shift: see pointerSettled
             setAllTasks(prev => {
                 const others = prev.filter(t => t.noteId !== noteId);
                 return [...others, ...fresh];
@@ -2506,6 +2599,67 @@ function PlannerApp() {
             await reload();   // fall back to a full reload
         }
     }, [applyDateSuffixes, scanArchived, reload]);
+
+    /* ── Real time ─────────────────────────────────────────────────────
+       React to note changes anywhere (this window, other windows, sync, the
+       highlighter, Claude via API) without pressing ⟳:
+         - a changed note that has cards, or any note when the whole tree is
+           in scope → re-fetch just that note
+         - a changed note outside a narrowed scope, a #todo/#email/#archived
+           label change, or a large burst → one full rescan
+         - an external change to the #plannerdata note → adopt it, so the
+           board's in-memory state never overwrites another writer's change
+       Changes are batched for 400 ms. */
+    const rtRef = useRef({});
+    rtRef.current = { reload, reloadNote, stateNoteId, configNoteId, config, systemNoteIds };
+    useEffect(() => {
+        const pending = { ids: new Set(), attrs: false, timer: null };
+        const flush = async () => {
+            const { reload, reloadNote, stateNoteId, configNoteId, config, systemNoteIds } = rtRef.current;
+            const ids = [...pending.ids];
+            const attrs = pending.attrs;
+            pending.ids.clear();
+            pending.attrs = false;
+
+            if (stateNoteId && ids.includes(stateNoteId)) {
+                try {
+                    const raw = await runOnBackend(id => {
+                        const n = api.getNote(id);
+                        return n ? n.getContent() : null;
+                    }, [stateNoteId]);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        const json = JSON.stringify(parsed);
+                        if (!lastSavedStateRef.current.includes(json)) {
+                            lastSavedStateRef.current = [...lastSavedStateRef.current.slice(-9), json];
+                            skipNextSaveRef.current = true;
+                            setPlannerData(parsed);
+                        }
+                    }
+                } catch (err) { console.error('realtime state:', err); }
+            }
+
+            const skip = new Set([stateNoteId, configNoteId, ...(systemNoteIds || [])]);
+            const noteIds = ids.filter(id => !skip.has(id));
+            if (!noteIds.length && !attrs) return;
+            const wholeTree = config.mode !== 'include' && !(config.subtrees || []).length;
+            const onBoard = new Set(allTasksRef.current.map(t => t.noteId));
+            if (attrs || noteIds.length > 15 || (!wholeTree && noteIds.some(id => !onBoard.has(id)))) {
+                await reload();
+                return;
+            }
+            for (const id of noteIds) await reloadNote(id);
+        };
+        const unsubscribe = onEntitiesReloaded((lr) => {
+            const { ids, attrs } = readLoadResults(lr);
+            if (!ids.size && !attrs) return;
+            ids.forEach(id => pending.ids.add(id));
+            pending.attrs = pending.attrs || attrs;
+            clearTimeout(pending.timer);
+            pending.timer = setTimeout(flush, 400);
+        });
+        return () => { clearTimeout(pending.timer); unsubscribe(); };
+    }, []);
 
     /* Close a one-off task (mode 'done' | 'cancel'). The card is marked
        "closing" (faded, unclickable) but kept in its slot until the note write
@@ -2917,6 +3071,7 @@ function PlannerApp() {
                 if (existing && sameTab) {
                     await existing.setNote(task.noteId);
                     if (tm.activateNoteContext) await tm.activateNoteContext(existing.ntxId);
+                    flashTaskLine(existing.ntxId, task);
                     return;
                 }
                 const before = new Set(tm.noteContexts.map(c => c.ntxId));
@@ -2927,6 +3082,7 @@ function PlannerApp() {
                     if (created) { previewNtxId.current = created.ntxId; break; }
                     await new Promise(r => setTimeout(r, 50));
                 }
+                flashTaskLine(previewNtxId.current, task);
                 return;
             }
             await api.openSplitWithNote(task.noteId, true);

@@ -850,7 +850,35 @@ function checkAreas() {
 new MutationObserver(checkAreas).observe(document.body, { childList: true, subtree: true });
 setTimeout(checkAreas, 200);
 
-// Count: on startup, every 2 min, and when the window regains focus.
+// Count: on startup, every 2 min, when the window regains focus, and ~2 s
+// after any note/attribute change (Trilium's entitiesReloaded event — covers
+// edits here, in the planner, in other windows and via sync). The hook is the
+// same shared registry the planner uses, so triggerEvent is wrapped only once.
+(function subscribeToNoteChanges() {
+    const ac = window.glob && window.glob.appContext;
+    if (!ac || typeof ac.triggerEvent !== 'function') return;
+    if (!ac.__taskPlannerListeners) {
+        ac.__taskPlannerListeners = new Set();
+        const orig = ac.triggerEvent.bind(ac);
+        ac.triggerEvent = function (name, data) {
+            const r = orig(name, data);
+            if (name === 'entitiesReloaded' && data && data.loadResults) {
+                for (const l of ac.__taskPlannerListeners) {
+                    try { l(data.loadResults); } catch (e) { console.error('entitiesReloaded listener:', e); }
+                }
+            }
+            return r;
+        };
+    }
+    ac.__taskPlannerListeners.add((lr) => {
+        let changed = false;
+        try { changed = (lr.getNoteIds ? lr.getNoteIds() : []).length > 0; } catch (_) {}
+        try { changed = changed || (Array.isArray(lr.contentNoteIdToComponentId) && lr.contentNoteIdToComponentId.length > 0); } catch (_) {}
+        try { changed = changed || (lr.getAttributeRows ? lr.getAttributeRows() : []).length > 0; } catch (_) {}
+        if (changed) scheduleCountRefresh(2000);
+    });
+})();
+
 scheduleCountRefresh(1500);
 setInterval(() => scheduleCountRefresh(0), 120000);
 let lastFocusRefresh = 0;
