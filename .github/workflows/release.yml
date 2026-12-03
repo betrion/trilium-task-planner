@@ -64,6 +64,6 @@ jobs:
           generate_release_notes: true
           body: |
             **Install:** download the `trilium-task-planner-*.zip` below and in Trilium right-click a note → **Import into note** → pick the zip.
-            Leave *Safe import* on and afterwards rename `~disabled:renderNote` → `~renderNote` (on *Weekly Planner*) and `#disabled:run` → `#run` (on *Task highlighter*), or untick *Safe import*. Then Ctrl+R.
+            Leave *Safe import* on and afterwards rename `~disabled:renderNote` → `~renderNote` (on *Weekly Planner*) and both `#disabled:run` → `#run` (on *Task highlighter*), or untick *Safe import*. Then Ctrl+R.
 
             **Upgrading:** don't import a second copy. Paste the new `planner.jsx`, `task-highlighter.js` and `.css` over your existing code notes (they're in the zip and in the source archive).

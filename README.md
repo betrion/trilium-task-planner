@@ -70,7 +70,7 @@ PREFIX  text  @date  !priority  [progress%]  #tag  ~interval
 1. Download `trilium-task-planner-X.Y.Z.zip` from [Releases](../../releases).
 2. In Trilium, right-click any note → **Import into note** → pick the zip.
 3. With *Safe import* on (the default), Trilium disables two attributes for safety. Rename them back:
-   `~disabled:renderNote` → `~renderNote` on **Weekly Planner**, and `#disabled:run` → `#run` on **Task highlighter**.
+   `~disabled:renderNote` → `~renderNote` on **Weekly Planner**, and both `#disabled:run` labels → `#run` on **Task highlighter** (`frontendStartup` for desktop, `mobileStartup` for Trilium's mobile frontend).
    Alternatively, untick *Safe import* when importing.
 4. Press **Ctrl+R** and open **Weekly Planner**.
 
@@ -83,7 +83,7 @@ Optional: add a launcher to the launch bar that opens *Weekly Planner*, with the
 | File | Trilium note |
 | --- | --- |
 | `planner/planner.jsx` | JSX code note, shown through a Render note with `~renderNote` → this note |
-| `highlighter/task-highlighter.js` | JS frontend code note with `#run=frontendStartup` |
+| `highlighter/task-highlighter.js` | JS frontend code note with `#run=frontendStartup` and `#run=mobileStartup` (two labels) |
 | `highlighter/task-highlighter.css` | CSS code note with `#appCss` |
 
 Then press Ctrl+R. Desktop apps that sync with a server need to sync first.

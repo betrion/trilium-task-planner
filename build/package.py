@@ -43,7 +43,7 @@ INTRO = f"""<h2>Task Planner {html.escape(VERSION)}</h2>
 <ol>
 <li>If you imported with <strong>Safe import</strong> on (the default), two attributes arrive disabled. In the
 attribute bar, rename <code>~disabled:renderNote</code> on <em>Weekly Planner</em> to <code>~renderNote</code>, and
-<code>#disabled:run</code> on <em>Task highlighter</em> to <code>#run</code>. (Or untick Safe import when importing.)</li>
+both <code>#disabled:run</code> labels on <em>Task highlighter</em> to <code>#run</code> (one is for desktop, one for the mobile frontend). (Or untick Safe import when importing.)</li>
 <li>Reload the frontend (Ctrl+R). Desktop apps that sync with a server need to sync first.</li>
 <li>Open <em>Weekly Planner</em>. Optionally add a launcher to the launch bar with the icon <code>bx bx-task</code> that opens it; the
 highlighter shows a “N today / M overdue” count on that launcher.</li>
@@ -91,7 +91,7 @@ def build():
                     "isClone": False, "noteId": ID_JS, "notePath": [ID_ROOT, ID_JS], "title": "Task highlighter",
                     "notePosition": 20, "prefix": None, "isExpanded": False, "type": "code",
                     "mime": "application/javascript;env=frontend",
-                    "attributes": [attr("label", "run", "frontendStartup", 10)],
+                    "attributes": [attr("label", "run", "frontendStartup", 10), attr("label", "run", "mobileStartup", 20)],
                     "dataFileName": "Task highlighter.js", "attachments": [],
                 },
                 {
