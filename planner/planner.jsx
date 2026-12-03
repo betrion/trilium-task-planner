@@ -1386,6 +1386,15 @@ body.pl-resizing * { cursor:col-resize !important; }
     transition:opacity .12s, background .12s, border-color .12s;
 }
 .pl-task-done-btn { top:27px; }
+/* ⋯ opens the move/priority menu; phones only (no drag, no right-click). */
+.pl-task-more-btn {
+    position:absolute; top:49px; right:5px;
+    width:18px; height:18px;
+    border:1.5px solid ${theme.border}; border-radius:50%;
+    background:${theme.bgRoot}; color:${theme.textMuted};
+    font-size:12px; font-weight:700; line-height:1;
+    display:flex; align-items:center; justify-content:center; cursor:pointer;
+}
 .pl-task:hover .pl-task-cancel-btn { opacity:1; }
 .pl-task-cancel-btn:hover, .pl-task-cancel-btn.armed {
     opacity:1; background:${theme.colorCancelBtn}; border-color:${theme.colorCancelBtn}; color:#fff;
@@ -1433,6 +1442,37 @@ body.pl-resizing * { cursor:col-resize !important; }
     .pl-task-done-btn { opacity:.7; }
     .pl-task-cancel-btn { opacity:.7; }
 }
+
+/* ── Phone layout: tab strip + one full-width column ── */
+.pl-root.mobile .pl-header { padding:8px 10px; gap:6px; }
+.pl-root.mobile .pl-board { display:block; overflow-x:hidden; overflow-y:auto;
+                            padding:0 10px 110px; }
+.pl-root.mobile .pl-col { width:auto; max-height:none; }
+.pl-root.mobile .pl-col-head { display:none; }
+.pl-root.mobile .pl-tasks { overflow:visible; }
+.pl-root.mobile .pl-task { font-size:15px; padding:9px 34px 9px 11px; }
+.pl-root.mobile .pl-task-done-btn,
+.pl-root.mobile .pl-task-cancel-btn,
+.pl-root.mobile .pl-task-more-btn { width:24px; height:24px; right:6px; opacity:.85; font-size:13px; }
+.pl-root.mobile .pl-task-cancel-btn { top:6px; }
+.pl-root.mobile .pl-task-done-btn { top:36px; }
+.pl-root.mobile .pl-task-more-btn { top:66px; }
+.pl-root.mobile .pl-task { min-height:96px; }
+.pl-tabs { display:flex; gap:6px; overflow-x:auto; padding:8px 10px;
+           flex-shrink:0; -webkit-overflow-scrolling:touch; scrollbar-width:none; }
+.pl-tabs::-webkit-scrollbar { display:none; }
+.pl-tab { flex:0 0 auto; display:flex; flex-direction:column; align-items:center;
+          min-width:52px; padding:5px 9px; border-radius:8px;
+          border:1px solid ${theme.border}; background:${theme.bgPanel};
+          color:${theme.text}; font:inherit; cursor:pointer; }
+.pl-tab-name { font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.05em; }
+.pl-tab-count { font-size:12px; color:${theme.textMuted}; margin-top:1px; }
+.pl-tab.today { border-color:#89b4fa; }
+.pl-tab.today .pl-tab-name { color:#5a7fb8; }
+.pl-tab.active { background:#89b4fa; border-color:#89b4fa; color:#111; }
+.pl-tab.active .pl-tab-name, .pl-tab.active .pl-tab-count { color:#111; }
+.pl-tab .pl-tab-over { color:#e74c3c; font-weight:700; }
+.pl-tab.active .pl-tab-over { color:#7a0d0d; }
 
 /* Progress bar at the bottom edge of the card. Clicking cycles 0→25→50→75→0. */
 .pl-task-progress {
@@ -1799,7 +1839,7 @@ document.addEventListener('pointerdown', (e) => {
     if (e.pointerType && e.pointerType !== 'mouse') pointerSettled = true;
 }, true);
 
-function TaskCard({ task, closing, overrides, draggable, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
+function TaskCard({ task, closing, overrides, draggable, showMore, onClick, onContextMenu, onMarkDone, onCancel, onSetProgress, onDismissOverdue, onDragStart, onDragEnd }) {
     const [working, setWorking] = useState(false);
     // Two-click cancel: first click arms the ✕ (turns red), a second click
     // within 3s cancels. Avoids a blocking confirm() dialog and accidental hits.
@@ -1907,6 +1947,19 @@ function TaskCard({ task, closing, overrides, draggable, onClick, onContextMenu,
             >
                 ✓
             </button>
+            {showMore && (
+                <button
+                    class="pl-task-more-btn"
+                    title="Move or set priority"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: r.left, clientY: r.bottom + 4 });
+                    }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                >⋯</button>
+            )}
             <div style={{ paddingRight: '20px' }}>
                 <KindChip
                     kind={task.kind}
@@ -1997,6 +2050,7 @@ function Column({
                             closing={!!(closingIds && closingIds.has(t.id))}
                             overrides={overrides}
                             draggable={!mobile}
+                            showMore={mobile}
                             onClick={(e) => onCardClick(t, e)}
                             onContextMenu={(e) => onCardContextMenu(t, e)}
                             onMarkDone={onCardMarkDone}
@@ -2370,6 +2424,7 @@ function PlannerApp() {
     const [config, setConfig] = useState(DEFAULT_PLANNER_CONFIG);
     const [configLoaded, setConfigLoaded] = useState(false);
     const [showConfig, setShowConfig] = useState(false);
+    const [mobileTab, setMobileTab] = useState(null);   // column key shown on phones (null = today/first)
     const [pendingClear, setPendingClear] = useState(null);
     const [contextMenu, setContextMenu] = useState(null);        // { task, x, y } | null
     const configSaveDebounceRef = useRef(null);
@@ -2956,14 +3011,15 @@ function PlannerApp() {
     const weekCols = useMemo(() => getWeekCols(weekOffset), [weekOffset]);
     const dayCol = useMemo(() => getDayCol(dayOffset), [dayOffset]);
     const visibleDateCols = useMemo(() => {
+        if (mobile) return weekCols;                       // phones: every day of the week as a tab
         if (viewMode === VIEW_MODES.DAY) return [dayCol];
         if (viewMode === VIEW_MODES.WORK) return weekCols.slice(0, 5);
         return weekCols;
-    }, [viewMode, weekCols, dayCol]);
+    }, [viewMode, weekCols, dayCol, mobile]);
     const wkLabel = useMemo(() => weekLabel(visibleDateCols), [visibleDateCols]);
     const visibleKeys = useMemo(() => new Set(visibleDateCols.map(c => c.key)), [visibleDateCols]);
-    const isCurrentRange = viewMode === VIEW_MODES.DAY ? dayOffset === 0 : weekOffset === 0;
-    const clearScopeLabel = viewMode === VIEW_MODES.DAY ? 'day' : (viewMode === VIEW_MODES.WORK ? 'workweek' : 'week');
+    const isCurrentRange = (viewMode === VIEW_MODES.DAY && !mobile) ? dayOffset === 0 : weekOffset === 0;
+    const clearScopeLabel = mobile ? 'week' : viewMode === VIEW_MODES.DAY ? 'day' : (viewMode === VIEW_MODES.WORK ? 'workweek' : 'week');
 
     const filteredTasks = useMemo(() => applyFilters(viewTasks, filters), [viewTasks, filters]);
 
@@ -2984,11 +3040,18 @@ function PlannerApp() {
     ];
 
     const moveDateRange = useCallback((delta) => {
-        if (viewMode === VIEW_MODES.DAY) setDayOffset(d => d + delta);
+        if (viewMode === VIEW_MODES.DAY && !mobile) setDayOffset(d => d + delta);
         else setWeekOffset(w => w + delta);
-    }, [viewMode]);
+    }, [viewMode, mobile]);
 
-    const jumpToToday = useCallback(() => { setWeekOffset(0); setDayOffset(0); }, []);
+    /* Phones show one column: the chosen tab if it's in view, else today, else the first day. */
+    const shownMobileKey = (() => {
+        if (mobileTab && allCols.some(c => c.key === mobileTab)) return mobileTab;
+        const today = allCols.find(c => c.isToday);
+        return today ? today.key : (allCols[1] || allCols[0]).key;
+    })();
+
+    const jumpToToday = useCallback(() => { setWeekOffset(0); setDayOffset(0); setMobileTab(null); }, []);
 
     if (loading && allTasks.length === 0) {
         return <div style={{ padding: '24px', color: theme.textMuted }}>Loading…</div>;
@@ -3002,7 +3065,7 @@ function PlannerApp() {
         : [];
 
     return (
-        <div class="pl-root">
+        <div class={`pl-root${mobile ? ' mobile' : ''}`}>
             {migration && !migration.finished && (
                 <div class="pl-migrate">
                     <div class="pl-migrate-text">
@@ -3049,26 +3112,29 @@ function PlannerApp() {
             )}
 
             <div class="pl-header">
-                <span style={{ fontSize: '18px', fontWeight: 700 }}>Planner</span>
+                {!mobile && <span style={{ fontSize: '18px', fontWeight: 700 }}>Planner</span>}
                 <button class="pl-btn icon" onClick={() => moveDateRange(-1)}
                     title={viewMode === VIEW_MODES.DAY ? 'Previous day' : 'Previous week'}>‹</button>
                 <span style={{ fontSize: '16px', color: theme.textMuted, whiteSpace: 'nowrap' }}>{wkLabel}</span>
                 <button class="pl-btn icon" onClick={() => moveDateRange(1)}
                     title={viewMode === VIEW_MODES.DAY ? 'Next day' : 'Next week'}>›</button>
-                <div class="pl-view-toggle" title="Choose planner date columns">
+                {!mobile && <div class="pl-view-toggle" title="Choose planner date columns">
                     <button class={`pl-view-btn${viewMode === VIEW_MODES.WEEK ? ' active' : ''}`}
                         onClick={() => setViewMode(VIEW_MODES.WEEK)} title="Show Monday to Sunday">Week</button>
                     <button class={`pl-view-btn${viewMode === VIEW_MODES.WORK ? ' active' : ''}`}
                         onClick={() => setViewMode(VIEW_MODES.WORK)} title="Show Monday to Friday">Work</button>
                     <button class={`pl-view-btn${viewMode === VIEW_MODES.DAY ? ' active' : ''}`}
                         onClick={() => setViewMode(VIEW_MODES.DAY)} title="Show one day">Day</button>
-                </div>
+                </div>}
                 {!isCurrentRange && (
                     <button class="pl-btn muted" onClick={jumpToToday}>today</button>
                 )}
-                <span style={{ fontSize: '14px', color: theme.textMuted, marginLeft: 'auto' }}>
-                    {planned}/{total} planned
-                </span>
+                {!mobile && (
+                    <span style={{ fontSize: '14px', color: theme.textMuted, marginLeft: 'auto' }}>
+                        {planned}/{total} planned
+                    </span>
+                )}
+                {mobile && <span style={{ marginLeft: 'auto' }} />}
                 <button class="pl-btn muted" onClick={(e) => requestClearVisible(e, visibleKeys, clearScopeLabel)}
                     title={`Clear this ${clearScopeLabel}`}>↺</button>
                 <button class="pl-btn muted" onClick={reload} disabled={includeEmpty}
@@ -3143,17 +3209,37 @@ function PlannerApp() {
 
             <CapturePanel onCapture={capture} working={capturing} />
 
+            {mobile && (
+                <div class="pl-tabs">
+                    {allCols.map(col => {
+                        const n = col.isBacklog ? backlog.length : getDayTasks(filteredTasks, col.key).length;
+                        const cls = ['pl-tab', col.isToday ? 'today' : '', col.key === shownMobileKey ? 'active' : ''].filter(Boolean).join(' ');
+                        return (
+                            <button key={col.key} class={cls} onClick={() => setMobileTab(col.key)}>
+                                <span class="pl-tab-name">{col.isBacklog ? 'Backlog' : col.label}</span>
+                                <span class="pl-tab-count">
+                                    {col.isBacklog
+                                        ? (overdueCount ? <span class="pl-tab-over">{overdueCount}⚠ </span> : null)
+                                        : <span>{col.dateStr} · </span>}
+                                    {n}
+                                </span>
+                            </button>
+                        );
+                    })}
+                </div>
+            )}
+
             <div class="pl-board">
-                {allCols.map(col => {
+                {(mobile ? allCols.filter(c => c.key === shownMobileKey) : allCols).map(col => {
                     const tasks = col.isBacklog ? backlog : getDayTasks(filteredTasks, col.key);
                     let widthStyle;
                     if (col.isBacklog) {
                         widthStyle = mobile
-                            ? { width: '200px', flex: '0 0 auto' }
+                            ? {}
                             : { width: `${backlogWidth}px`, flex: `0 0 ${backlogWidth}px` };
                     } else {
                         widthStyle = mobile
-                            ? { width: '130px', flex: '0 0 auto' }
+                            ? {}
                             : { flex: '1 1 0', minWidth: viewMode === VIEW_MODES.DAY ? '260px' : '120px' };
                     }
                     const marker = insertMarker.col === col.key ? insertMarker.beforeId : null;
