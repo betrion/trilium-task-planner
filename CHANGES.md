@@ -115,3 +115,12 @@ lives in the task's own line:
   "Due Fri 4 Dec · overdue by 3 days — click to reschedule", and so on.
 - Typing `@today`, `@tomorrow` or `@mon` … `@sun` followed by a space in edit mode converts it to an ISO date.
 - The toolbar count takes its scope from the `#taskPlanner` note and also refreshes on created or deleted notes.
+
+## v1.1.0 (2026-12-03): phones
+
+- **Phone layout** (below 700 px): a tab strip with the Backlog and each day of the week (dates, counts, today
+  highlighted, overdue count on the Backlog tab) and one full-width column. Cards get a ⋯ button that opens the
+  move/priority menu, since touch screens have no drag or right-click. Larger ✕ / ✓ / ⋯ buttons, a compact header,
+  and bottom padding so Trilium's floating mobile toolbar doesn't cover the last card.
+- **Highlighter on Trilium's mobile frontend:** the script now also carries `#run=mobileStartup` (Trilium runs
+  `frontendStartup` scripts on desktop only). The release zip includes both labels.
