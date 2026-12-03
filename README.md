@@ -1,130 +1,126 @@
-# Trilium Task Planner
+# 🗓️ Trilium Task Planner
 
-A weekly task board and in-note task tools for [Trilium Notes](https://triliumnotes.org/) (TriliumNext).
+**Your notes are already full of TODOs. This turns them into a weekly board.**
 
-Write tasks as plain lines anywhere in your notes, such as `TODO reply to Alex @tomorrow !1 #work`. The planner collects them into a Backlog plus day columns. The highlighter turns those lines into clickable, colour-coded tasks inside the notes themselves.
+Write a task anywhere in [Trilium Notes](https://triliumnotes.org/) (TriliumNext), exactly where the thought happened:
 
-> **Credits.** This project is derived from the **Trilium weekly task planner by [Paulo van Breugel](https://github.com/ecodiv)**
-> ([ecodiv/Trilium_scripts](https://github.com/ecodiv/Trilium_scripts), GPL-3.0). His planner builds on the
-> [weekly planner](https://github.com/orgs/TriliumNext/discussions/9676) by [ricolandia](https://github.com/ricolandia),
-> which was inspired by the [Task-hub](https://github.com/ZangXincz/TriliumNext-Task-Hub) by [ZangXincz](https://github.com/ZangXincz).
-> The board layout, drag & drop and the basic task syntax come from that work.
->
-> This repository started from Paulo's git history. It has since diverged into a separate project: the planner keeps
-> no state of its own (everything is written into the task lines), and an in-note highlighter has been added. It is **not** intended
-> as a pull request upstream. For the original, use Paulo's repository. See [CHANGES.md](CHANGES.md) for what was changed.
+```
+Syntax reference (not a task):
+TODO reply to Alex @tomorrow !1 #work
+```
+
+It shows up on a drag-and-drop weekly board. Drag the card to Thursday and the line in your note now says `@2026-12-03`.
+Tick it off and the line turns grey with a little `✓` stamp. No database, no sync headaches, no second place where your
+tasks secretly live: **the text in your notes is the whole truth.**
 
 ![Weekly board](docs/screenshots/board.png)
 
-*The weekly board. Backlog lists overdue tasks first, then unplanned ones. Badges show priority (`!1`, `!2`), recurrence (↻) and a progress bar along the card's bottom edge. (All tasks in these screenshots are made up.)*
+<sub>All tasks in these screenshots are made up. Nobody actually needs a photographer for the team page.</sub>
 
-| In-note highlighter | Reschedule from a date |
+> [!NOTE]
+> **🤖 Built with AI.** This project was written largely by an AI assistant (Anthropic's Claude), working with a human
+> who described what he wanted, tested every change in his own Trilium and said "still buggy" a lot. The code has been used
+> daily, but it hasn't had a traditional human code review. Read it before you trust it with anything important, and
+> please open an issue if something breaks.
+
+## ✨ What it does
+
+**On the board**
+- 📅 Week, work-week and day views, plus a **Backlog** that lists overdue tasks first (they keep nagging until you deal with them) and then the unplanned ones.
+- 🖱️ **Drag a card to a day** and its `@date` is rewritten in your note. Drop it in the Backlog and the date is removed.
+- 🔢 **Priorities** `!1` `!2` `!3` sort the cards within each day.
+- 📊 **Progress** `[40%]`: click the bar on a card to step it up.
+- 🔁 **Recurring tasks** `~1w`: ticking one off moves it to the next occurrence instead of closing it.
+- ⚡ **Real time.** Edit a task in a note, in another window or through sync, and the board updates by itself.
+- 👀 **Click a card** to open its note in a side pane, scrolled to the task, which briefly glows so you can find it.
+
+**Inside your notes** (the highlighter)
+
+| | |
 | --- | --- |
-| ![Highlighted task lines](docs/screenshots/note.png) | ![Date menu](docs/screenshots/date-menu.png) |
-| Prefix chips; `@date` in red (overdue), orange (today) or blue (later); `!n`, `[n%]` and `~interval` tokens; hover tooltips. DONE and CANCELLED lines carry a close stamp. | Click any `@date` to move it. The line is rewritten and the board follows within a second. |
+| ![Highlighted task lines](docs/screenshots/note.png) | Task words become coloured chips. Dates turn **red** when overdue, **orange** today and **blue** later. Hover any token for a plain-English tooltip ("75% complete", "Repeats every week"). |
+| ![Kind menu](docs/screenshots/kind-menu.png) | **Click the TODO word** to change the task's kind, close it, or schedule it. This works in read-only mode too. |
+| ![Date menu](docs/screenshots/date-menu.png) | **Click a date** to reschedule: today, tomorrow, next Friday, +1 week, or any date. |
+| ![Card context menu](docs/screenshots/menu.png) | **Right-click a card** on the board to move it or set its priority. |
+| ![Toolbar count](docs/screenshots/toolbar-count.png) | A toolbar launcher shows how many tasks are due today and how many are overdue. |
 
-| Change a task's kind | Card menu | Toolbar count |
-| --- | --- | --- |
-| ![Kind menu](docs/screenshots/kind-menu.png) | ![Card context menu](docs/screenshots/menu.png) | ![Toolbar count](docs/screenshots/toolbar-count.png) |
-| Click the prefix word, in edit or read-only mode. | Right-click a card to move it or set its priority. | Today and overdue counts on the launcher. |
-
-## What's in here
-
-| Path | What it is | Trilium note setup |
-| --- | --- | --- |
-| `planner/planner.jsx` | The weekly board (Preact/JSX render widget) | JSX code note, shown via a Render note with `~renderNote` → this note |
-| `highlighter/task-highlighter.js` | In-note task chips, kind menu, date menu, toolbar count | JS frontend code note with `#run=frontendStartup` |
-| `highlighter/task-highlighter.css` | Styles for the highlighter | CSS code note with `#appCss` |
-
-## Task syntax
+## ✍️ Writing tasks
 
 ```
 Syntax reference (not tasks):
-PREFIX text @date !priority [progress%] #tag ~interval
+PREFIX  text  @date  !priority  [progress%]  #tag  ~interval
 ```
 
-- **Kinds:** `TODO`, `CHECK`, `DEFER`, `IDEA`, `TOREAD` and `EMAIL` are open tasks. `DONE` and `CANCELLED` are closed tasks.
-- **Placement:** the prefix must start a paragraph or list item, followed by a space. Put one task per paragraph.
-- **`@date`:** `@today`, `@tomorrow`, `@mon` … `@sun`, or `@2026-12-04`. Typed in edit mode, the relative forms turn into an ISO date when you press space.
-- **`!1` / `!2` / `!3`:** priority (1 = highest). Sorts cards within a day; no priority sorts last.
-- **`[40%]`:** progress. Only written when you use the progress control on a card.
-- **`#tags`** feed the planner's filter. A **`~7d` / `~2w`** token makes a task recurring.
-- **Closed lines** are greyed out. CANCELLED lines are also struck through. Both get a close stamp: `✓ 2026-11-30` for DONE, `✕ 2026-11-30` for CANCELLED.
-- **Whole notes** can be tasks too: label a note `#todo` or `#email`. The same tokens go in the label value, e.g. `#todo=2026-12-04 !1`.
+| Prefix | For |
+| --- | --- |
+| `TODO` | things to do |
+| `CHECK` | things to verify |
+| `DEFER` | not now, later |
+| `IDEA` | shower thoughts |
+| `TOREAD` | the reading pile |
+| `EMAIL` | replies you owe someone |
+| `DONE` / `CANCELLED` | closed (greyed out; cancelled lines are also struck through) |
 
-**The text is the only source of truth.** The planner stores nothing about tasks anywhere else, so editing a line by
-hand, through sync or through the API is always reflected on the board.
+- The prefix starts a paragraph or list item. **One task per paragraph.**
+- `@today`, `@tomorrow`, `@fri` or `@2026-12-04`. Type a relative one in edit mode, press space, and it becomes a real date.
+- `#tags` feed the board's filter. `~3d` or `~2w` makes the task repeat.
+- A whole note can be a task too: give it a `#todo` label (`#todo=2026-12-04 !1`).
 
-## Features
+## 📦 Install
 
-### Planner (board)
-- Week / work-week / day views, Backlog (overdue first, then unplanned), drag & drop, right-click menu (move, priority), progress, filters, recurrence, quick capture.
-- **Real time.** The board updates by itself when tasks change anywhere: in this window, another window, through sync,
-  from the highlighter or over the API. You don't need to press ⟳.
-- **Clicking a card** opens its note in one side pane, reused across clicks. The task's line is scrolled into view and
-  briefly flashes.
-- **✓ marks done, ✕ cancels.** The ✕ needs two clicks within 3 s. Both rewrite the source line: DONE becomes grey, CANCELLED becomes grey and struck through, and each adds a close-date stamp.
-- **Moving a card rewrites its tokens in the note.** Dropping it on a day sets `@date`; dropping it on Backlog removes it.
-  Where it lands in the column sets its priority: top → `!1`, under a card → that card's priority. The right-click menu,
-  dismissing an overdue badge and the progress control write the same way.
-- **✓ on a recurring task** moves its `@date` to the next occurrence and clears its progress.
-- **"Clear this week"** sends every task on the visible days back to the Backlog by removing their `@date`, after a
-  confirmation that says how many lines will change.
+### The easy way
 
-### Highlighter (inside notes)
-- **Coloured task prefixes.** In read mode the prefix becomes a coloured chip. In edit mode the line gets a coloured left border.
-- **Click a prefix → kind menu.** Switch between TODO, CHECK, DEFER, IDEA, TOREAD, EMAIL, DONE and CANCELLED, or open **📅 Schedule…**.
-  - In **edit mode** the change goes through the editor and Ctrl+Z undoes it.
-  - In **read-only mode** the saved note is rewritten. The line is found by position and its text is checked first.
-- **Coloured `@date` tokens** (red = overdue, orange = today, blue = later). Click one to reschedule: Today, Tomorrow, the next weekdays, +1 week, a date picker, or remove the date. The coloring uses the CSS Highlight API, so the editor's DOM is never touched.
-- **Coloured `!n`, `[n%]` and `~interval` tokens**, and **hover tooltips** on all tokens in both modes
-  ("Priority 1 (highest)", "40% complete", "Repeats every week", "Due Fri 4 Dec · tomorrow").
-- **Toolbar count.** The Weekly Planner launcher shows `N today` and, when anything is late, a red `M overdue`. It uses the same rules as the board.
+1. Grab `trilium-task-planner-X.Y.Z.zip` from [**Releases**](../../releases).
+2. In Trilium, right-click any note → **Import into note** → pick the zip.
+3. With *Safe import* on (the default), Trilium disables two attributes for safety. Rename them back:
+   `~disabled:renderNote` → `~renderNote` on **Weekly Planner**, and `#disabled:run` → `#run` on **Task highlighter**.
+   Alternatively, untick *Safe import* when importing.
+4. Press **Ctrl+R** and open **Weekly Planner**. 🎉
 
-## Install
+Optional: add a launcher to the launch bar that opens *Weekly Planner*, with the icon `bx bx-task`, to get the today/overdue counter.
 
-### From a release (easiest)
+**Upgrading?** Don't import a second copy, because two highlighters would fight. Paste the new files over your existing code notes instead.
 
-Download `trilium-task-planner-X.Y.Z.zip` from [Releases](../../releases). In Trilium, right-click the note you want it under → **Import into note** → pick the zip. It creates a ready-wired *Task Planner* subtree (planner render note, planner.jsx, highlighter JS and CSS).
+### The manual way
 
-With *Safe import* on (the default), two attributes arrive disabled: rename `~disabled:renderNote` → `~renderNote` on *Weekly Planner* and `#disabled:run` → `#run` on *Task highlighter*. Or untick *Safe import* when importing. Then press Ctrl+R.
+| File | Make it a… |
+| --- | --- |
+| `planner/planner.jsx` | JSX code note, shown through a Render note with `~renderNote` → this note |
+| `highlighter/task-highlighter.js` | JS frontend code note with `#run=frontendStartup` |
+| `highlighter/task-highlighter.css` | CSS code note with `#appCss` |
 
-To upgrade, don't import a second copy (two highlighters would both run). Paste the new files over your existing code notes.
+Then press Ctrl+R. Desktop apps that sync with a server need to sync first.
 
-### By hand
+**Coming from Paulo's original planner** (with a `#plannerdata` note)? The planner shows a banner that previews the
+migration. It writes your stored dates into the task lines and archives the old notes. Nothing is deleted.
 
-1. **Planner.** Create a JSX code note containing `planner/planner.jsx`. Create a Render note with a relation `~renderNote` pointing to it. Open the Render note. The planner marks its code note `#taskPlanner`; settings are stored there as labels (see below).
-2. **Highlighter.**
-   - Create a JS frontend code note with `highlighter/task-highlighter.js` and add the label `#run=frontendStartup`.
-   - Create a CSS code note with `highlighter/task-highlighter.css` and add the label `#appCss`.
-   - Reload the frontend (Ctrl+R).
-3. **Optional toolbar count.** Add a launcher to the launch bar that opens the planner's Render note, and give it the icon `bx bx-task`. The highlighter finds the launcher by that icon; change `LAUNCHER_ICON` in the script to use another icon.
+## ⚙️ Settings
 
-**Upgrading from a version with a `#plannerdata` state note:** the planner shows a banner with a preview of what it
-will write. Migrate puts the stored dates into the task lines, moves the settings, and archives the old notes as
-"(retired)". Nothing is deleted.
+These live on the planner's JSX code note:
 
-Desktop apps that sync with a server need to sync before Ctrl+R picks up script changes.
+- **Which notes to scan:** the ⚙ button (stored as `#plannerScopeMode` and `~plannerScope` relations).
+- **Colours and sizes:** `#wp_*` labels, e.g. `#wp_todo=#ed7a2a`, `#wp_backlog_width=320`, `#wp_scan_archived=false`.
+- View mode, filters and Backlog width are remembered per device.
 
-## Settings
+## 🐛 Known quirks
 
-All on the planner's JSX code note (`#taskPlanner`):
+- Priorities are a bit loose: typing `!1` by hand doesn't always move the card up, and several cards can share `!1`.
+- The date tooltip can linger on top of the date menu.
+- The done/cancelled grey (`#cfcfcf`) is written into note HTML. If you change `#wp_color_done_text`, change `DONE_COLOR` in the highlighter too.
+- Needs the CSS Custom Highlight API (any recent Chromium; recent Firefox). Tested on TriliumNext 0.10x, desktop and browser.
 
-- `#plannerScopeMode=exclude|include` plus `~plannerScope` relations to the subtrees to skip or scan. The ⚙ button edits these.
-- `#wp_*` labels override colours and sizes, e.g. `#wp_color_done_text`, `#wp_backlog_width`, `#wp_scan_archived`.
-- View mode, filters and Backlog width are remembered per device (localStorage).
+## 🙏 Credits
 
-## Notes and limits
+This started as a fork of the **Trilium weekly task planner by [Paulo van Breugel](https://github.com/ecodiv)**
+([ecodiv/Trilium_scripts](https://github.com/ecodiv/Trilium_scripts)). His planner builds on the
+[weekly planner](https://github.com/orgs/TriliumNext/discussions/9676) by [ricolandia](https://github.com/ricolandia),
+which was inspired by [Task-hub](https://github.com/ZangXincz/TriliumNext-Task-Hub) by [ZangXincz](https://github.com/ZangXincz).
+The board layout, drag & drop and the original task syntax come from their work.
 
-- The close colour `#cfcfcf` is written into note HTML. Keep `DONE_COLOR` in the highlighter in sync with the planner's `#wp_color_done_text` label if you change it.
-- Whole-note tasks (`#todo` / `#email`) keep their tokens in the label value, since their text is the note title and a drag should not rename notes.
-- A task line is only rewritten if it still matches what the board read. If it changed in the meantime, the board resyncs instead of guessing.
-- Tested with TriliumNext 0.10x on desktop (Electron) and in the browser. The CSS Highlight API needs a Chromium-based or recent Firefox engine.
+Since then it has grown into its own thing: no planner state at all (everything lives in the task lines), plus the
+in-note highlighter. It isn't meant to be merged upstream; for the original, see Paulo's repository.
+[CHANGES.md](CHANGES.md) lists everything that was changed.
 
-## Releases
+## 📄 License
 
-Pushing a tag `v*` runs `.github/workflows/release.yml`: `build/package.py` builds the import zip in Trilium's own export format (`!!!meta.json`, format 2), checks it, and attaches it to a GitHub release. Pushes to `main` build the same zip as a workflow artifact. Build it locally with `python3 build/package.py v1.2.3` (output in `dist/`).
-
-## License
-
-GNU General Public License v3.0. See [LICENSE](LICENSE). The original planner is © Paulo van Breugel, and the modifications are © 2026 betrion. This project was developed with the help of AI (Claude).
+[GPL-3.0](LICENSE). The original planner is © Paulo van Breugel; the modifications are © 2026 betrion, written with AI assistance (Claude by Anthropic).
